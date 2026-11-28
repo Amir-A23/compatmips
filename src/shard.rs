@@ -138,7 +138,7 @@ impl Shard {
         };
         for rec in records {
             let p = parse(rec)?;
-            next.push_unique(p)?;
+            next.push_unique(&p)?;
         }
         *self = next;
         Ok(records.len())
@@ -183,7 +183,7 @@ impl Shard {
         self.index.reserve(records.len());
 
         for rec in records {
-            match parse(rec).and_then(|p| self.push_unique(p)) {
+            match parse(rec).and_then(|p| self.push_unique(&p)) {
                 Ok(()) => {}
                 Err(err) => {
                     self.rollback(orig_len);
@@ -231,8 +231,8 @@ impl Shard {
         // already resolved (no second index lookup needed).
         for (pos, p) in parsed {
             match pos {
-                Some(i) => self.overwrite(i, p),
-                None => self.push(p)?,
+                Some(i) => self.overwrite(i, &p),
+                None => self.push(&p)?,
             }
         }
         Ok(records.len())
@@ -265,7 +265,7 @@ impl Shard {
             .and_then(|&i| usize::try_from(i).ok())
     }
 
-    fn push(&mut self, p: Parsed) -> Result<(), Error> {
+    fn push(&mut self, p: &Parsed) -> Result<(), Error> {
         let at = u32::try_from(self.ids.len()).map_err(|_| Error::TooManyRecords)?;
         self.index.insert(Key(p.id), at);
         self.rows.push(p.row);
@@ -276,7 +276,7 @@ impl Shard {
     }
 
     /// Insert a new item in one hash lookup, failing if the id already exists.
-    fn push_unique(&mut self, p: Parsed) -> Result<(), Error> {
+    fn push_unique(&mut self, p: &Parsed) -> Result<(), Error> {
         use std::collections::hash_map::Entry;
         let at = u32::try_from(self.ids.len()).map_err(|_| Error::TooManyRecords)?;
         match self.index.entry(Key(p.id)) {
@@ -305,7 +305,7 @@ impl Shard {
         self.ids.truncate(orig_len);
     }
 
-    fn overwrite(&mut self, i: usize, p: Parsed) {
+    fn overwrite(&mut self, i: usize, p: &Parsed) {
         if let (Some(row), Some(conflict), Some(meta)) = (
             self.rows.get_mut(i),
             self.conflicts.get_mut(i),
