@@ -1,0 +1,4 @@
+# The WebAssembly build uses 128-bit SIMD (supported by V8, so Node and Deno).
+# Native builds (tests) use the portable scalar path.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

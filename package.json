@@ -1,0 +1,17 @@
+{
+  "name": "compatmips",
+  "version": "0.1.0",
+  "private": true,
+  "description": "compatmips: a K-MIPS reciprocal recommender calculation engine (WebAssembly glue)",
+  "license": "GPL-3.0-only",
+  "author": "Amir",
+  "type": "module",
+  "main": "js/compatmips.mjs",
+  "files": ["js/compatmips.mjs"],
+  "scripts": {
+    "build": "cargo build --release --target wasm32-unknown-unknown",
+    "test": "node --test js/test.mjs",
+    "bench": "node js/bench.mjs",
+    "example": "node examples/fit-and-search.mjs"
+  }
+}
