@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 description = "compatmips: a K-MIPS reciprocal recommender calculation engine. Exact, filtered top-k by inner product, with two-sided eligibility and conflict rules, for WebAssembly and native Rust."
-license = "GPL-3.0-only"
+license = "Apache-2.0"
 keywords = ["recommender", "mips", "top-k", "simd", "wasm"]
 categories = ["algorithms", "wasm", "science"]
 

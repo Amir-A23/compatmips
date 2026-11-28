@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "compatmips: a K-MIPS reciprocal recommender calculation engine (WebAssembly glue)",
-  "license": "GPL-3.0-only",
+  "license": "Apache-2.0",
   "author": "Amir",
   "type": "module",
   "main": "js/compatmips.mjs",

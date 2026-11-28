@@ -239,10 +239,6 @@ application rather than supplied by end users.
 
 ## License
 
-Copyright (C) 2026 Amir.
+Copyright 2026 Amir.
 
-compatmips is licensed under the GNU General Public License, version 3. See
-[LICENSE](LICENSE) for the full text.
-
-This program is distributed WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
-FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+compatmips is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.
