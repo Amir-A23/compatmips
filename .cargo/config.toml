@@ -2,3 +2,9 @@
 # Native builds (tests) use the portable scalar path.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
+
+# The property tests' random number generator (getrandom, via proptest) links
+# a Windows DLL with `dlltool` on the GNU toolchain, which isn't always
+# installed. The legacy backend links normally. Only dev-dependencies use it.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["--cfg", 'getrandom_backend="windows_legacy"']

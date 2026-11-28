@@ -14,8 +14,12 @@ categories = ["algorithms", "wasm", "science"]
 # cdylib: the .wasm module; rlib: native use, tests and benchmarks.
 crate-type = ["cdylib", "rlib"]
 
-# No dependencies on purpose: nothing to audit, nothing to drift, a tiny .wasm.
+# No runtime dependencies on purpose: nothing to audit, nothing to drift, a tiny .wasm.
 [dependencies]
+
+[dev-dependencies]
+# Property-based tests only (tests/properties.rs); not part of the library.
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 # Vector width (lanes per item). The default is 128. Pick at most one.

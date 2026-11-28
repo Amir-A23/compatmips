@@ -5,7 +5,7 @@ for reciprocal recommender systems. It returns the `k` highest-scoring items for
 a query by exact inner product, subject to eligibility rules that are evaluated
 in both directions.
 
-The engine is written in Rust with no dependencies and compiles to a native
+The engine is written in Rust with no runtime dependencies and compiles to a native
 library or to a WebAssembly module of approximately 60 KB.
 
 This project was spun out off a more specialized implement for a private application, it does work fine on webassembly hooks like supabase for example.
@@ -39,8 +39,9 @@ a pairwise compatibility function is described in
   * Distance from the query location (bounding box followed by haversine).
 * Sharding. Items are partitioned into shards (for example by region), and a
   query fills results from shards in the order given.
-* Incremental updates through atomic load, upsert and remove operations, and
-  chunked loading for large shards.
+* Incremental updates through load, upsert and remove operations. Each batch
+  is validated in full before it is applied, so a rejected batch leaves the
+  shard unchanged. See [Concurrency](#concurrency).
 * Configurable vector width of 32, 64, 128 (default) or 256 lanes.
 * Validation of all input. Malformed records and requests are rejected with an
   error code; the engine does not panic on invalid input.
@@ -172,17 +173,56 @@ R² = 0.927), the shortlist contained 96.9% of the true top 20 results at
 ## Testing
 
 ```bash
-cargo test                                # Unit, differential and robustness tests
+cargo test                                # Unit, differential, property and robustness tests
 cargo test --features dims32              # Repeat for dims64 and dims256
 cargo clippy --all-targets
 cargo build --release --target wasm32-unknown-unknown
 node --test js/test.mjs                   # WebAssembly build against a JavaScript reference
+cargo +nightly fuzz run engine_ops        # Requires cargo-fuzz; see fuzz/
 ```
 
-The differential tests compare each search against a brute-force reference
-implementation over randomized shards, filters, conflict rules, ties and
-exclusions. The robustness tests submit randomized and mutated input to every
-entry point.
+The test suite consists of the following:
+
+* Unit tests for each module.
+* Differential tests, which compare each search against a brute-force
+  reference implementation over randomized shards, filters, conflict rules,
+  ties and exclusions.
+* Property-based tests ([tests/properties.rs](tests/properties.rs), using
+  proptest), which check encoding round trips, parsing of arbitrary input,
+  search results against the reference, tie ordering, and sequences of load,
+  upsert and remove operations against a model. Failing cases are shrunk to a
+  minimal example, and seeds of past failures are kept in
+  `tests/properties.proptest-regressions`.
+* Robustness tests, which submit randomized and mutated input to every entry
+  point.
+* Coverage-guided fuzz targets ([fuzz/](fuzz/), using cargo-fuzz and
+  libFuzzer) for record parsing, request parsing and sequences of engine
+  operations. A failed operation must leave the engine unchanged. Continuous
+  integration runs each target for 60 seconds.
+
+The library is not tested under Miri. Native builds contain no `unsafe` code
+(it is denied crate-wide), and the only `unsafe` blocks are the 128-bit loads
+in the WebAssembly SIMD path, which Miri does not support. Those loads read
+16 bytes from 16-byte halves of a fixed-size 32-byte block, and the WebAssembly
+build is tested against a reference implementation in `js/test.mjs`.
+
+## Concurrency
+
+The engine performs no internal synchronization.
+
+* Updates are all-or-nothing, not concurrent. `load`, `upsert` and `remove`
+  validate the entire batch before modifying the shard, so a failed call has
+  no effect. This is a guarantee about failure, not about isolation from
+  concurrent readers.
+* In Rust, searches take `&Engine` and updates take `&mut Engine`, so the
+  borrow checker prevents a search from running during an update. To serve
+  searches from multiple threads while updating, wrap the engine in a
+  `std::sync::RwLock`, or build a replacement shard and swap it in.
+* In WebAssembly, each module instance is single-threaded and calls cannot
+  overlap. To search during a long load, load into a new shard and switch
+  queries to it when the load completes.
+* The JavaScript `loadChunked` method is not all-or-nothing across chunks. If
+  a chunk is rejected, the shard is emptied.
 
 ## Limits
 

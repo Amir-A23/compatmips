@@ -3,7 +3,7 @@
 //!
 //! Vector rows, conflict masks, filter fields and ids live in four
 //! parallel vectors, kept in lockstep. An id → position index supports upserts
-//! and removals. Every batch operation validates or rolls back atomically, so a
+//! and removals. Every batch operation validates or rolls back as a whole, so a
 //! bad batch leaves the shard exactly as it was.
 
 use core::hash::{BuildHasherDefault, Hash, Hasher};
@@ -292,7 +292,7 @@ impl Shard {
         }
     }
 
-    /// Undo everything appended since `orig_len` (used to keep [`Self::extend`] atomic).
+    /// Undo everything appended since `orig_len` (used to keep [`Self::extend`] all or nothing).
     fn rollback(&mut self, orig_len: usize) {
         if let Some(added_ids) = self.ids.get(orig_len..) {
             for id in added_ids {

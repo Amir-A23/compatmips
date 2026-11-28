@@ -1,0 +1,41 @@
+[package]
+name = "compatmips-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# `cargo fuzz` builds with the default features, which link libFuzzer.
+# `cargo check --no-default-features` type-checks the targets without a C++
+# toolchain.
+default = ["libfuzzer"]
+libfuzzer = ["libfuzzer-sys/link_libfuzzer"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", default-features = false }
+compatmips = { path = ".." }
+
+[[bin]]
+name = "parse_record"
+path = "fuzz_targets/parse_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_request"
+path = "fuzz_targets/parse_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_ops"
+path = "fuzz_targets/engine_ops.rs"
+test = false
+doc = false
+bench = false

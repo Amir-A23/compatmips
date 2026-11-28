@@ -39,3 +39,16 @@ jobs:
           test "$size" -lt 131072
       - run: node --test js/test.mjs
       - run: node examples/fit-and-search.mjs 5000
+
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse_record, parse_request, engine_ops]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz for 60 seconds
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60

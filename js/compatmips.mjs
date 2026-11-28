@@ -92,7 +92,7 @@ export class CompatMips {
 
   /**
    * Load a shard in chunks so the input buffer stays small (bounded memory)
-   * instead of one buffer as large as the shard. Not atomic across chunks:
+   * instead of one buffer as large as the shard. Not all-or-nothing across chunks:
    * on error the shard is emptied.
    */
   loadChunked(handle, records, chunkRecords = 65536) {
