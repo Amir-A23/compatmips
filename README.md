@@ -8,6 +8,8 @@ in both directions.
 The engine is written in Rust with no dependencies and compiles to a native
 library or to a WebAssembly module of approximately 60 KB.
 
+This project was spun out off a more specialized implement for a private application, it does work fine on webassembly hooks like supabase for example.
+
 ## Overview
 
 Reciprocal recommenders match two parties who must each be acceptable to the
