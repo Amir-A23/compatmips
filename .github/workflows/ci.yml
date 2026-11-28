@@ -32,7 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
-      - uses: bytecodealliance/actions/wasmtime/setup@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
       - name: Run Rust test suite on wasm32-wasip1 SIMD
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run

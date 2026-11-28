@@ -18,7 +18,12 @@ use compatmips::{
     SpanFilter,
 };
 
-const FIXTURE: &str = concat!(
+/// The committed fixture, compiled in so the test also runs under WASI, where
+/// wasmtime gives the test no access to host files.
+const FIXTURE_JSON: &str = include_str!("fixtures/wire-golden.json");
+
+/// Where bless mode writes a regenerated fixture (native runs only).
+const FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/wire-golden.json"
 );
@@ -117,30 +122,31 @@ fn rust_encoding_matches_the_shared_fixture() {
     let batch = encode_batch(schema(), &records()).unwrap();
     let query_bytes = encode_query(&query()).unwrap();
 
+    // The bytes decode back to the inputs (with exclusions sorted).
+    assert_eq!(decode_batch(&batch).unwrap(), (schema(), records()));
+    let mut expected = query();
+    expected.exclude_ids.sort_unstable();
+    assert_eq!(decode_query(&query_bytes).unwrap(), expected);
+
     if std::env::var_os("COMPATMIPS_BLESS").is_some() {
         let json = format!(
             "{{\n  \"note\": \"Bytes encoded by tests/golden.rs. js/test.mjs encodes the same inputs and must match. Regenerate with COMPATMIPS_BLESS=1 cargo test --test golden.\",\n  \"batch\": \"{}\",\n  \"query\": \"{}\"\n}}\n",
             hex(&batch),
             hex(&query_bytes)
         );
-        std::fs::write(FIXTURE, json).unwrap();
+        std::fs::write(FIXTURE_PATH, json).unwrap();
+        // The compiled-in copy is now stale; run the test again to check the new file.
+        return;
     }
 
-    let json = std::fs::read_to_string(FIXTURE).unwrap();
     assert_eq!(
         hex(&batch),
-        fixture_field(&json, "batch"),
+        fixture_field(FIXTURE_JSON, "batch"),
         "CMR2 bytes changed"
     );
     assert_eq!(
         hex(&query_bytes),
-        fixture_field(&json, "query"),
+        fixture_field(FIXTURE_JSON, "query"),
         "CMQ2 bytes changed"
     );
-
-    // The fixture decodes back to the inputs (with exclusions sorted).
-    assert_eq!(decode_batch(&batch).unwrap(), (schema(), records()));
-    let mut expected = query();
-    expected.exclude_ids.sort_unstable();
-    assert_eq!(decode_query(&query_bytes).unwrap(), expected);
 }

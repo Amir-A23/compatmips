@@ -203,3 +203,5 @@ The test suite includes:
 Copyright 2026 Amir.
 
 `compatmips` is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the software and assume any risks associated with doing so. See Section 7 (Disclaimer of Warranty) and Section 8 (Limitation of Liability) of the License, and the License for the specific language governing permissions and limitations.
