@@ -1,81 +1,137 @@
-//! Random sequences of engine operations on fuzzer-chosen bytes.
-//!
-//! The input is read as a list of operations: one opcode byte, one shard
-//! byte, a 16-bit length, then that many payload bytes. Every operation must
-//! return `Ok` or `Err` without panicking, and an operation that fails must
-//! leave the engine unchanged (checked with a probe search before and after).
+//! Fuzz sequences of FFI and engine operations: no panics, and any rejected
+//! mutation must leave all live shards unchanged.
 
 #![no_main]
 
-use compatmips::record::DIMS;
-use compatmips::{Engine, RequestSpec};
+use compatmips::ffi::{
+    cm_engine_create, cm_engine_drop, cm_exclusions_add, cm_exclusions_create,
+    cm_exclusions_remove, cm_explain, cm_input, cm_output_len, cm_output_ptr, cm_release_buffers,
+    cm_search, cm_search_stats, cm_shard_create, cm_shard_drop, cm_shard_extend, cm_shard_get,
+    cm_shard_len, cm_shard_load, cm_shard_remove, cm_shard_swap, cm_shard_upsert,
+};
+use compatmips::wire::encode_query;
+use compatmips::{Query, Schema};
 use libfuzzer_sys::fuzz_target;
 
-const MAX_SHARDS: usize = 4;
+const MAX_FUZZ_SHARDS: usize = 4;
 
-fn probe(engine: &Engine, handles: &[u32]) -> Vec<(usize, Vec<compatmips::Hit>)> {
-    handles
+fn write_ffi_input(payload: &[u8]) -> bool {
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return false;
+    };
+    let ptr = cm_input(len);
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+    }
+    true
+}
+
+fn snapshot(eng: u32, schema: Schema, shards: &[u32]) -> Vec<(i32, Vec<u8>)> {
+    shards
         .iter()
-        .map(|&h| {
-            let len = engine.shard(h).map_or(0, compatmips::shard::Shard::len);
-            let k = u16::try_from(len.clamp(1, 1_000)).unwrap_or(1_000);
-            let req = RequestSpec::new(k, [1; DIMS], vec![h])
-                .encode()
-                .unwrap_or_default();
-            (len, engine.search(&req).unwrap_or_default())
+        .map(|&sh| {
+            let len = cm_shard_len(eng, sh);
+            let k = u16::try_from(len.clamp(1, 1_000)).unwrap_or(1);
+            let q = Query::new(schema, k, vec![1; usize::from(schema.dims())], vec![sh]);
+            let q_bytes = encode_query(&q).unwrap_or_default();
+            let mut hits_bytes = Vec::new();
+            if write_ffi_input(&q_bytes) && cm_search(eng) >= 0 {
+                let out_len = usize::try_from(cm_output_len()).unwrap_or(0);
+                let out_ptr = cm_output_ptr();
+                hits_bytes = unsafe { core::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            }
+            (len, hits_bytes)
         })
         .collect()
 }
 
 fuzz_target!(|data: &[u8]| {
-    let mut engine = Engine::new();
-    let mut handles: Vec<u32> = Vec::new();
-    let mut rest = data;
+    let Some((&schema_byte, mut rest)) = data.split_first() else {
+        return;
+    };
+    let dims = [32u16, 64, 128, 256][usize::from(schema_byte & 0b11)];
+    let gates = (schema_byte >> 2) & 0b11;
+    let spans = (schema_byte >> 4) & 0b111;
+    let geo = (schema_byte >> 7) != 0;
+    let Ok(schema) = Schema::new(dims, gates, spans, geo) else {
+        return;
+    };
 
-    while let [op, shard, lo, hi, tail @ ..] = rest {
+    let eng_rc = cm_engine_create(0x1122_3344, 0x5566_7788);
+    let Ok(eng) = u32::try_from(eng_rc) else {
+        return;
+    };
+    let excl = u32::try_from(cm_exclusions_create(eng)).unwrap_or(0);
+    let mut shards: Vec<u32> = Vec::new();
+
+    while let [op, idx_byte, lo, hi, tail @ ..] = rest {
         let len = usize::from(u16::from_le_bytes([*lo, *hi])).min(tail.len());
         let (payload, next) = tail.split_at(len);
         rest = next;
 
-        if handles.len() < MAX_SHARDS
-            && (handles.is_empty() || *op % 8 == 7)
-            && let Ok(h) = engine.create_shard()
-        {
-            handles.push(h);
+        if shards.len() < MAX_FUZZ_SHARDS && (shards.is_empty() || *op % 9 == 8) {
+            let rc = cm_shard_create(
+                eng,
+                u32::from(schema.dims()),
+                u32::from(schema.gates()),
+                u32::from(schema.spans()),
+                u32::from(schema.geo()),
+            );
+            if let Ok(sh) = u32::try_from(rc) {
+                shards.push(sh);
+            }
         }
-        let Some(&h) = handles.get(usize::from(*shard) % handles.len().max(1)) else {
+        let Some(&sh) = shards.get(usize::from(*idx_byte) % shards.len().max(1)) else {
             continue;
         };
 
-        let before = probe(&engine, &handles);
-        let result = match op % 7 {
-            0 => engine.shard_mut(h).and_then(|s| s.load(payload)),
-            1 => engine.shard_mut(h).and_then(|s| s.upsert(payload)),
-            2 => engine.shard_mut(h).and_then(|s| s.extend(payload)),
-            3 => engine.shard_mut(h).and_then(|s| s.remove(payload)),
-            4 => engine.search(payload).map(|hits| hits.len()),
-            5 => {
-                // A well-formed search over every shard, with fuzzer-chosen k.
-                let k = u16::from(*shard).max(1);
-                RequestSpec::new(k, [1; DIMS], handles.clone())
-                    .encode()
-                    .and_then(|req| engine.search(&req))
-                    .map(|hits| {
-                        assert!(hits.len() <= usize::from(k));
-                        hits.len()
-                    })
+        let before = snapshot(eng, schema, &shards);
+        if !write_ffi_input(payload) {
+            continue;
+        }
+
+        let rc = match op % 11 {
+            0 => cm_shard_load(eng, sh),
+            1 => cm_shard_upsert(eng, sh),
+            2 => cm_shard_extend(eng, sh),
+            3 => cm_shard_remove(eng, sh),
+            4 => cm_shard_get(eng, sh),
+            5 => cm_exclusions_add(eng, excl),
+            6 => cm_exclusions_remove(eng, excl),
+            7 => cm_search(eng),
+            8 => cm_search_stats(eng),
+            9 => cm_explain(eng, sh),
+            _ => {
+                if shards.len() >= 2 {
+                    let other = shards[(usize::from(*idx_byte) + 1) % shards.len()];
+                    let swap_rc = cm_shard_swap(eng, sh, other);
+                    if swap_rc >= 0 {
+                        shards.retain(|&x| x != other);
+                    }
+                    swap_rc
+                } else {
+                    let drop_rc = cm_shard_drop(eng, sh);
+                    if drop_rc >= 0 {
+                        shards.retain(|&x| x != sh);
+                    }
+                    drop_rc
+                }
             }
-            _ => engine.drop_shard(h).map(|()| {
-                handles.retain(|&x| x != h);
-                0
-            }),
         };
-        if result.is_err() {
+
+        // Failed shard mutations (ops 0..=3) must leave every shard snapshot identical.
+        if matches!(op % 11, 0..=3) && rc < 0 {
             assert_eq!(
-                probe(&engine, &handles),
+                snapshot(eng, schema, &shards),
                 before,
-                "a failed operation changed the engine"
+                "failed shard mutation changed live shard state"
             );
         }
     }
+
+    let _ = cm_engine_drop(eng);
+    cm_release_buffers();
 });

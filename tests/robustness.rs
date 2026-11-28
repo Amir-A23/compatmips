@@ -1,89 +1,109 @@
-//! Untrusted-input robustness: random and mutated bytes into every entry
-//! point must come back as `Ok` or `Err`, never a panic, and a refused batch
-//! must leave the engine exactly as it was.
+//! Untrusted-input robustness and transactional rollback tests across wire and FFI entry points.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
-use compatmips::query::HEADER_LEN;
-use compatmips::record::{DIMS, RECORD_LEN, RecordSpec};
-use compatmips::{Engine, Request, RequestSpec};
+mod common;
 
-struct Rng(u64);
+use common::Rng;
+use compatmips::ffi::{
+    MAX_INPUT, cm_engine_create, cm_engine_drop, cm_exclusions_drop, cm_input, cm_release_buffers,
+    cm_search, cm_shard_create, cm_shard_load, cm_shard_swap,
+};
+use compatmips::wire::{
+    BATCH_HEADER_LEN, QUERY_HEADER_LEN, decode_batch, decode_query, encode_batch, encode_query,
+    extend_shard_wire, load_shard_wire, upsert_shard_wire,
+};
+use compatmips::{Engine, Error, Geo, Query, Record, Schema, Span};
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
-    }
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
-    }
-}
-
-fn valid_record(rng: &mut Rng) -> [u8; RECORD_LEN] {
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&rng.bytes(16));
-    let mut r = RecordSpec::new(id, [3; DIMS]);
-    r.attrs[0] = 500;
-    r.encode()
+fn sample_record(rng: &mut Rng, schema: Schema) -> Record {
+    let mut r = Record::for_schema(schema, rng.id(), vec![3; usize::from(schema.dims())]);
+    r.spans[0] = Some(Span::exact(500));
+    r.geo = Geo::point(315_000, 10_169_000);
+    r
 }
 
 #[test]
-fn garbage_never_panics_and_refusals_change_nothing() {
+fn mutated_wire_inputs_never_panic_and_failed_batches_leave_shard_intact() {
     let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
-    let mut engine = Engine::new();
-    let h = engine.create_shard().unwrap();
-    let base: Vec<u8> = (0..50).flat_map(|_| valid_record(&mut rng)).collect();
-    engine.shard_mut(h).unwrap().load(&base).unwrap();
-    let valid_request = RequestSpec::new(20, [1; DIMS], vec![h]).encode().unwrap();
-    let before = engine.search(&valid_request).unwrap();
+    let schema = Schema::DEFAULT;
+    let mut engine = Engine::with_seed(42);
+    let h = engine.create_shard(schema).unwrap();
 
-    for i in 0..20_000 {
+    let base_records: Vec<Record> = (0..40).map(|_| sample_record(&mut rng, schema)).collect();
+    let base_batch = encode_batch(schema, &base_records).unwrap();
+    load_shard_wire(engine.shard_mut(h).unwrap(), &base_batch).unwrap();
+
+    let valid_q = Query::new(schema, 20, vec![1; 128], vec![h]);
+    let valid_q_bytes = encode_query(&valid_q).unwrap();
+    let baseline_hits = engine.search(&valid_q).unwrap();
+
+    for i in 0..10_000 {
         let len = match i % 4 {
-            0 => rng.below(200),
-            1 => RECORD_LEN * (1 + rng.below(4)),
-            2 => valid_request.len(),
-            _ => HEADER_LEN + 4 + 16 * rng.below(4),
+            0 => rng.below(240),
+            1 => BATCH_HEADER_LEN + compatmips::wire::record_len(schema) * (1 + rng.below(3)),
+            2 => valid_q_bytes.len(),
+            _ => QUERY_HEADER_LEN + 256 + 8 + 32 + 4 + 16 * rng.below(4),
         };
         let junk = rng.bytes(len);
+        let _ = decode_batch(&junk);
+        let _ = decode_query(&junk);
+        let _ = upsert_shard_wire(engine.shard_mut(h).unwrap(), &junk);
+        let _ = extend_shard_wire(engine.shard_mut(h).unwrap(), &junk);
 
-        // Every call returns; nothing panics.
-        let _ = Request::parse(&junk);
-        let _ = engine.search(&junk);
-        let shard = engine.shard_mut(h).unwrap();
-        let _ = shard.upsert(&junk);
-        let _ = shard.remove(&junk);
-
-        // Mutate one byte of a valid request: refused or answered, never a panic.
-        let mut mutated = valid_request.clone();
-        let at = rng.below(mutated.len());
-        mutated[at] = rng.bytes(1)[0];
-        let _ = engine.search(&mutated);
+        let mut mutated_q = valid_q_bytes.clone();
+        let pos = rng.below(mutated_q.len());
+        mutated_q[pos] ^= rng.bytes(1)[0];
+        if let Ok(q) = decode_query(&mutated_q) {
+            let _ = engine.search(&q);
+        }
     }
 
-    // Junk that happened to parse could have changed the shard; reload and
-    // confirm a refused load leaves it intact.
-    engine.shard_mut(h).unwrap().load(&base).unwrap();
-    let mut bad = base.clone();
-    // One item in the middle with half a location (latitude set, longitude unknown).
-    bad[RECORD_LEN * 8 - 8..RECORD_LEN * 8 - 4].copy_from_slice(&0i32.to_le_bytes());
-    assert!(engine.shard_mut(h).unwrap().load(&bad).is_err());
-    assert_eq!(engine.search(&valid_request).unwrap(), before);
+    // Reload clean baseline and verify mid-batch corruption rolls back completely.
+    load_shard_wire(engine.shard_mut(h).unwrap(), &base_batch).unwrap();
+    let mut bad_batch = base_batch.clone();
+    // Corrupt the 5th record's geo: set latitude to 0 while longitude stays i32::MIN (if unset) or out of range.
+    let fifth_geo_start = BATCH_HEADER_LEN + 5 * compatmips::wire::record_len(schema) - 12;
+    bad_batch[fifth_geo_start..fifth_geo_start + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+    assert_eq!(
+        load_shard_wire(engine.shard_mut(h).unwrap(), &bad_batch),
+        Err(Error::BadRecord)
+    );
+    assert_eq!(engine.search(&valid_q).unwrap(), baseline_hits);
 }
 
 #[test]
-fn oversized_counts_are_refused_before_allocation() {
-    // Claims 2^32 - 1 exclusions in a tiny buffer.
-    let mut req = RequestSpec::new(10, [0; DIMS], vec![1]).encode().unwrap();
-    req[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(Request::parse(&req).is_err());
-    // Claims 65535 shards.
-    let mut req = RequestSpec::new(10, [0; DIMS], vec![1]).encode().unwrap();
-    req[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
-    assert!(Request::parse(&req).is_err());
+fn oversized_headers_and_bad_ffi_handles_are_rejected_cleanly() {
+    let schema = Schema::DEFAULT;
+    let q = Query::new(schema, 10, vec![0; 128], vec![1]);
+
+    // Claim u32::MAX inline exclusions in a small buffer.
+    let mut bad_excl = encode_query(&q).unwrap();
+    bad_excl[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode_query(&bad_excl), Err(Error::TooManyExclusions));
+
+    // Claim u16::MAX shards.
+    let mut bad_shards = encode_query(&q).unwrap();
+    bad_shards[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_eq!(decode_query(&bad_shards), Err(Error::BadQuery));
+
+    // Claim u32::MAX records in CMR2 header.
+    let mut bad_batch = encode_batch(schema, &[]).unwrap();
+    bad_batch[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode_batch(&bad_batch), Err(Error::TooManyRecords));
+
+    // FFI boundary checks.
+    assert!(cm_input(u32::try_from(MAX_INPUT + 1).unwrap()).is_null());
+    assert_eq!(cm_engine_drop(999_999), Error::UnknownEngine.code());
+
+    let eng = u32::try_from(cm_engine_create(1, 1)).unwrap();
+    assert_eq!(cm_shard_create(eng, 48, 1, 1, 1), Error::BadSchema.code());
+    assert_eq!(cm_shard_swap(eng, 1, 1), Error::UnknownShard.code());
+    assert_eq!(
+        cm_exclusions_drop(eng, 42),
+        Error::UnknownExclusionSet.code()
+    );
+    assert_eq!(cm_shard_load(999_999, 1), Error::UnknownEngine.code());
+    assert_eq!(cm_search(999_999), Error::UnknownEngine.code());
+    assert_eq!(cm_engine_drop(eng), 0);
+    cm_release_buffers();
 }

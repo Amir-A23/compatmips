@@ -1,31 +1,24 @@
 [package]
 name = "compatmips"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Amir"]
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "compatmips: a K-MIPS reciprocal recommender calculation engine. Exact, filtered top-k by inner product, with two-sided eligibility and conflict rules, for WebAssembly and native Rust."
+description = "compatmips: an exact, two-sided K-MIPS retrieval engine for reciprocal recommenders, targeting native Rust and WebAssembly."
 license = "Apache-2.0"
 keywords = ["recommender", "mips", "top-k", "simd", "wasm"]
 categories = ["algorithms", "wasm", "science"]
 
 [lib]
-# cdylib: the .wasm module; rlib: native use, tests and benchmarks.
+# cdylib: the .wasm module; rlib: native use, tests, fuzzers and benchmarks.
 crate-type = ["cdylib", "rlib"]
 
-# No runtime dependencies on purpose: nothing to audit, nothing to drift, a tiny .wasm.
+# Zero runtime dependencies by design.
 [dependencies]
 
 [dev-dependencies]
-# Property-based tests only (tests/properties.rs); not part of the library.
 proptest = { version = "1", default-features = false, features = ["std"] }
-
-[features]
-# Vector width (lanes per item). The default is 128. Pick at most one.
-dims32 = []
-dims64 = []
-dims256 = []
 
 [profile.release]
 opt-level = 3

@@ -1,55 +1,74 @@
+//! Engine and wire error codes.
+
 use core::fmt;
 
-/// Why an engine call was refused. Across the WebAssembly boundary these are
-/// returned as negative numbers ([`Error::code`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why an engine, shard, or wire call was rejected.
+///
+/// Across the C / WebAssembly boundary, errors are returned as negative status
+/// codes via [`Error::code`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i32)]
 #[non_exhaustive]
 pub enum Error {
-    /// The input is shorter than expected, or isn't a whole number of records or ids.
+    /// Input buffer is truncated, has trailing bytes, or is not a whole multiple of items.
     BadLength = 1,
-    /// A record has an out-of-range field (e.g. a bad location).
-    BadRecord = 2,
-    /// The same item id appears twice in one batch.
-    DuplicateId = 3,
+    /// Schema parameters are outside supported bounds.
+    BadSchema = 2,
+    /// Record, query, or batch schema does not match the target shard's schema.
+    SchemaMismatch = 3,
+    /// A record field is malformed (for example an invalid coordinate or span).
+    BadRecord = 4,
+    /// The same item id appears twice in one batch, or already exists during `extend`.
+    DuplicateId = 5,
     /// A shard would exceed [`crate::shard::MAX_RECORDS`].
-    TooManyRecords = 4,
-    /// No live shard has this handle.
-    UnknownShard = 5,
+    TooManyRecords = 6,
+    /// No live shard has this handle, or `swap_shard` handles are invalid.
+    UnknownShard = 7,
     /// Already holding [`crate::engine::MAX_LIVE_SHARDS`] shards.
-    TooManyShards = 6,
-    /// A search request is malformed (magic, flags, modes, ranges, duplicate shard handles).
-    BadRequest = 7,
-    /// `k` is 0 or above [`crate::query::MAX_K`].
-    BadK = 8,
-    /// More exclusions than [`crate::query::MAX_EXCLUSIONS`].
-    TooManyExclusions = 9,
-    /// Exclusions must be sorted ascending (byte order) with no duplicates.
-    UnsortedExclusions = 10,
-    /// The input buffer would exceed the engine's limit.
-    InputTooLarge = 11,
+    TooManyShards = 8,
+    /// No live exclusion set has this handle.
+    UnknownExclusionSet = 9,
+    /// Already holding [`crate::engine::MAX_EXCLUSION_SETS`] exclusion sets.
+    TooManyExclusionSets = 10,
+    /// No live engine instance has this handle (FFI).
+    UnknownEngine = 11,
+    /// Already holding the maximum number of live engines (FFI).
+    TooManyEngines = 12,
+    /// Query parameters, flags, shard list, or filter values are invalid.
+    BadQuery = 13,
+    /// Exclusion count exceeds [`crate::engine::MAX_EXCLUSIONS`].
+    TooManyExclusions = 14,
+    /// Inline exclusion ids are not strictly sorted ascending without duplicates.
+    UnsortedExclusions = 15,
+    /// Input buffer exceeds the FFI size limit.
+    InputTooLarge = 16,
 }
 
 impl Error {
-    /// The negative status code used across the WebAssembly boundary.
+    /// Negative status code returned across the C / WebAssembly ABI.
     pub const fn code(self) -> i32 {
         -(self as i32)
     }
 
-    /// The error for a negative status code, if it is one of ours.
+    /// Reconstruct an [`Error`] from its negative status code.
     pub const fn from_code(code: i32) -> Option<Self> {
         Some(match code {
             -1 => Self::BadLength,
-            -2 => Self::BadRecord,
-            -3 => Self::DuplicateId,
-            -4 => Self::TooManyRecords,
-            -5 => Self::UnknownShard,
-            -6 => Self::TooManyShards,
-            -7 => Self::BadRequest,
-            -8 => Self::BadK,
-            -9 => Self::TooManyExclusions,
-            -10 => Self::UnsortedExclusions,
-            -11 => Self::InputTooLarge,
+            -2 => Self::BadSchema,
+            -3 => Self::SchemaMismatch,
+            -4 => Self::BadRecord,
+            -5 => Self::DuplicateId,
+            -6 => Self::TooManyRecords,
+            -7 => Self::UnknownShard,
+            -8 => Self::TooManyShards,
+            -9 => Self::UnknownExclusionSet,
+            -10 => Self::TooManyExclusionSets,
+            -11 => Self::UnknownEngine,
+            -12 => Self::TooManyEngines,
+            -13 => Self::BadQuery,
+            -14 => Self::TooManyExclusions,
+            -15 => Self::UnsortedExclusions,
+            -16 => Self::InputTooLarge,
             _ => return None,
         })
     }
@@ -58,17 +77,22 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::BadLength => "input has the wrong length",
-            Self::BadRecord => "record has an invalid field",
-            Self::DuplicateId => "item id appears twice in one batch",
-            Self::TooManyRecords => "shard record limit reached",
+            Self::BadLength => "input has an invalid byte length",
+            Self::BadSchema => "schema parameters are out of range",
+            Self::SchemaMismatch => "schema does not match target shard",
+            Self::BadRecord => "record contains an invalid field",
+            Self::DuplicateId => "duplicate item id",
+            Self::TooManyRecords => "shard record limit exceeded",
             Self::UnknownShard => "unknown shard handle",
-            Self::TooManyShards => "live shard limit reached",
-            Self::BadRequest => "search request is malformed",
-            Self::BadK => "k is out of range",
-            Self::TooManyExclusions => "too many exclusions",
-            Self::UnsortedExclusions => "exclusions are not sorted and unique",
-            Self::InputTooLarge => "input is too large",
+            Self::TooManyShards => "live shard limit exceeded",
+            Self::UnknownExclusionSet => "unknown exclusion-set handle",
+            Self::TooManyExclusionSets => "live exclusion-set limit exceeded",
+            Self::UnknownEngine => "unknown engine handle",
+            Self::TooManyEngines => "live engine limit exceeded",
+            Self::BadQuery => "query is malformed",
+            Self::TooManyExclusions => "exclusion limit exceeded",
+            Self::UnsortedExclusions => "inline exclusions must be sorted and unique",
+            Self::InputTooLarge => "input buffer exceeds maximum size",
         })
     }
 }
@@ -81,23 +105,31 @@ mod tests {
 
     #[test]
     fn codes_round_trip() {
-        for e in [
+        let all = [
             Error::BadLength,
+            Error::BadSchema,
+            Error::SchemaMismatch,
             Error::BadRecord,
             Error::DuplicateId,
             Error::TooManyRecords,
             Error::UnknownShard,
             Error::TooManyShards,
-            Error::BadRequest,
-            Error::BadK,
+            Error::UnknownExclusionSet,
+            Error::TooManyExclusionSets,
+            Error::UnknownEngine,
+            Error::TooManyEngines,
+            Error::BadQuery,
             Error::TooManyExclusions,
             Error::UnsortedExclusions,
             Error::InputTooLarge,
-        ] {
-            assert!(e.code() < 0);
-            assert_eq!(Error::from_code(e.code()), Some(e));
+        ];
+        for (idx, err) in all.into_iter().enumerate() {
+            let expected = -i32::try_from(idx + 1).unwrap_or(0);
+            assert_eq!(err.code(), expected);
+            assert_eq!(Error::from_code(err.code()), Some(err));
+            assert_ne!(err.to_string(), "");
         }
         assert_eq!(Error::from_code(0), None);
-        assert_eq!(Error::from_code(-99), None);
+        assert_eq!(Error::from_code(-999), None);
     }
 }

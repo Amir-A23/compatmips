@@ -1,35 +1,39 @@
-//! Property-based tests (proptest). Each property is checked on generated
-//! inputs, and a failure is shrunk to a minimal counterexample.
-//!
-//! - Records and requests survive an encode/parse round trip.
-//! - Parsing arbitrary bytes returns `Ok` or `Err`, never a panic.
-//! - The dot product equals the scalar definition.
-//! - A search equals a brute-force reference (filter, score, sort, truncate).
-//! - A sequence of loads, upserts and removes leaves the engine equal to a
-//!   simple model, and a rejected batch changes nothing.
+//! Property-based tests (`proptest`) verifying wire round-trips, empty/extreme
+//! span invariants, SIMD dot products across all widths, full search & explain
+//! parity against the shared brute-force oracle (including distance), stateful
+//! shard/exclusion-set mutation models, and untrusted-byte safety.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
-use std::collections::BTreeMap;
+mod common;
 
-use compatmips::dot::{Weights, dot, dot_reference};
-use compatmips::filter::{ConflictMode, Range};
-use compatmips::record::{ATTRS, DIMS, Id, RECORD_LEN, RecordSpec, Row, UNKNOWN, parse};
-use compatmips::{Engine, Hit, Request, RequestSpec};
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::{reference_explain, reference_search};
+use compatmips::ffi::{
+    cm_engine_create, cm_engine_drop, cm_explain, cm_input, cm_release_buffers, cm_search,
+    cm_shard_create, cm_shard_extend, cm_shard_load, cm_shard_remove, cm_shard_upsert,
+};
+use compatmips::wire::{decode_batch, decode_query, encode_batch, encode_query};
+use compatmips::{
+    Conflict, ConflictRule, Engine, Gate, Geo, Id, MAX_LAT, MAX_LNG, Query, Record, ScanOrder,
+    Schema, ShardMode, Span, SpanFilter,
+};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
 fn config() -> ProptestConfig {
     ProptestConfig {
-        cases: 256,
+        cases: 192,
         ..ProptestConfig::default()
     }
 }
 
-// ---------------------------------------------------------------- strategies
+// ---------------------------------------------------------------------------
+// Strategies
+// ---------------------------------------------------------------------------
 
-/// Small id space, so duplicates and removals of held ids are common.
-fn id() -> impl Strategy<Value = Id> {
+fn small_id() -> impl Strategy<Value = Id> {
     (0u8..24).prop_map(|n| {
         let mut id = [0u8; 16];
         id[15] = n;
@@ -37,307 +41,381 @@ fn id() -> impl Strategy<Value = Id> {
     })
 }
 
-fn dims() -> impl Strategy<Value = [i8; DIMS]> {
-    // A few distinct values, so score ties are frequent.
+fn arb_schema() -> impl Strategy<Value = Schema> {
+    (
+        prop_oneof![Just(32u16), Just(64), Just(96), Just(128), Just(256)],
+        0u8..=4,
+        0u8..=6,
+        any::<bool>(),
+    )
+        .prop_map(|(dims, gates, spans, geo)| Schema::new(dims, gates, spans, geo).unwrap())
+}
+
+fn arb_dims(len: usize) -> impl Strategy<Value = Vec<i8>> {
     prop_oneof![
-        vec(any::<i8>(), DIMS),
-        vec(-2i8..=2, DIMS),
-        vec(prop_oneof![Just(i8::MIN), Just(i8::MAX)], DIMS),
+        vec(any::<i8>(), len),
+        vec(-2i8..=2, len),
+        vec(prop_oneof![Just(i8::MIN), Just(i8::MAX)], len),
     ]
-    .prop_map(|v| v.try_into().unwrap())
 }
 
-fn query() -> impl Strategy<Value = [i16; DIMS]> {
+fn arb_query_vec(len: usize) -> impl Strategy<Value = Vec<i16>> {
     prop_oneof![
-        vec(any::<i16>(), DIMS),
-        vec(-3i16..=3, DIMS),
-        vec(prop_oneof![Just(i16::MIN), Just(i16::MAX)], DIMS),
+        vec(any::<i16>(), len),
+        vec(-3i16..=3, len),
+        vec(prop_oneof![Just(i16::MIN), Just(i16::MAX)], len),
     ]
-    .prop_map(|v| v.try_into().unwrap())
 }
 
-fn mask32() -> impl Strategy<Value = u32> {
-    prop_oneof![Just(u32::MAX), 1u32..16]
+fn arb_gate() -> impl Strategy<Value = Gate> {
+    let mask = || prop_oneof![Just(u32::MAX), 1u32..16, Just(0u32)];
+    (mask(), mask()).prop_map(|(groups, accepts)| Gate { groups, accepts })
 }
 
-fn mask64() -> impl Strategy<Value = u64> {
-    prop_oneof![Just(0u64), (0u32..64).prop_map(|b| 1u64 << b), any::<u64>()]
-}
-
-fn attr() -> impl Strategy<Value = i32> {
-    prop_oneof![Just(UNKNOWN), -50i32..50, any::<i32>()]
-}
-
-fn location() -> impl Strategy<Value = Option<(i32, i32)>> {
+fn arb_opt_span() -> impl Strategy<Value = Option<Span>> {
     prop_oneof![
         Just(None),
-        (-9_000_000i32..=9_000_000, -18_000_000i32..=18_000_000).prop_map(Some),
+        Just(Some(Span::ALL)),
+        Just(Some(Span::exact(i32::MIN))),
+        Just(Some(Span::exact(i32::MAX))),
+        (-60i32..=60).prop_map(|v| Some(Span::exact(v))),
+        (-60i32..=60, -60i32..=60).prop_map(|(a, b)| Span::new(a.min(b), a.max(b))),
     ]
 }
 
-prop_compose! {
-    fn record()(
-        id in id(),
-        dims in dims(),
-        groups in mask32(),
-        accepts in mask32(),
-        has in mask64(),
-        rejects in mask64(),
-        attrs in vec(attr(), ATTRS),
-        location in location(),
-    ) -> RecordSpec {
-        RecordSpec { id, dims, groups, accepts, has, rejects, attrs: attrs.try_into().unwrap(), location }
-    }
+fn arb_span_filter() -> impl Strategy<Value = SpanFilter> {
+    (arb_opt_span(), any::<bool>()).prop_map(|(span, missing_passes)| SpanFilter {
+        span,
+        missing_passes,
+    })
 }
 
-fn range() -> impl Strategy<Value = Range> {
+fn arb_geo() -> impl Strategy<Value = Option<Geo>> {
     prop_oneof![
-        Just(Range::OPEN),
-        (-60i32..60, -60i32..60, any::<bool>()).prop_map(|(a, b, unknown_passes)| Range {
-            min: a.min(b),
-            max: a.max(b),
-            unknown_passes,
-        }),
+        Just(None),
+        (
+            -MAX_LAT..=MAX_LAT,
+            -MAX_LNG..=MAX_LNG,
+            prop_oneof![Just(0u32), 500u32..50_000],
+        )
+            .prop_map(|(lat, lng, r)| Geo::new(lat, lng, r)),
     ]
 }
 
-fn conflict() -> impl Strategy<Value = ConflictMode> {
-    prop_oneof![
-        Just(ConflictMode::Off),
-        Just(ConflictMode::Exclude),
-        prop_oneof![Just(0), Just(i32::MAX), 0i32..100_000].prop_map(ConflictMode::Penalty),
-    ]
+fn arb_conflict() -> impl Strategy<Value = Conflict> {
+    let m = || prop_oneof![Just(0u64), (0u32..8).prop_map(|b| 1u64 << b), any::<u64>()];
+    (m(), m()).prop_map(|(has, rejects)| Conflict { has, rejects })
 }
 
-prop_compose! {
-    /// A request without a distance filter (distance is covered by the
-    /// differential tests and the unit tests in `filter`).
-    fn request(shards: Vec<u32>)(
-        k in 1u16..40,
-        query in query(),
-        groups in mask32(),
-        accepts in mask32(),
-        has in mask64(),
-        rejects in mask64(),
-        conflict in conflict(),
-        ranges in vec(range(), ATTRS),
-        exclude in vec(id(), 0..6),
-    ) -> RequestSpec {
-        let mut r = RequestSpec::new(k, query, shards.clone());
-        r.groups = groups;
-        r.accepts = accepts;
-        r.has = has;
-        r.rejects = rejects;
-        r.conflict = conflict;
-        r.ranges = ranges.try_into().unwrap();
-        r.exclude = exclude;
-        r
-    }
-}
-
-// ---------------------------------------------------------------- reference
-
-fn passes(spec: &RequestSpec, m: &RecordSpec) -> bool {
-    m.groups & spec.accepts != 0
-        && spec.groups & m.accepts != 0
-        && spec.ranges.iter().zip(&m.attrs).all(|(r, &v)| {
-            if v == UNKNOWN {
-                r.unknown_passes
-            } else {
-                r.min <= v && v <= r.max
-            }
+fn arb_conflict_rule() -> impl Strategy<Value = ConflictRule> {
+    let m = || prop_oneof![Just(0u64), Just(u64::MAX), 0u64..256];
+    (
+        m(),
+        m(),
+        m(),
+        m(),
+        prop_oneof![Just(0i32), 1i32..50_000, Just(i32::MAX)],
+    )
+        .prop_map(|(has, rejects, exclude_mask, penalty_mask, raw_pen)| {
+            let penalty = if penalty_mask == 0 { 0 } else { raw_pen };
+            ConflictRule::new(has, rejects, exclude_mask, penalty_mask, penalty).unwrap()
         })
 }
 
-fn score(spec: &RequestSpec, m: &RecordSpec) -> Option<i32> {
-    let base = dot_reference(&m.dims, &spec.query);
-    let conflict = m.has & spec.rejects != 0 || m.rejects & spec.has != 0;
-    match (spec.conflict, conflict) {
-        (_, false) | (ConflictMode::Off, true) => Some(base),
-        (ConflictMode::Penalty(p), true) => Some(base.saturating_sub(p)),
-        (ConflictMode::Exclude, true) => None,
-    }
+fn arb_record(schema: Schema) -> impl Strategy<Value = Record> {
+    (
+        small_id(),
+        arb_dims(usize::from(schema.dims())),
+        arb_conflict(),
+        vec(arb_gate(), usize::from(schema.gates())),
+        vec(arb_opt_span(), usize::from(schema.spans())),
+        if schema.geo() {
+            arb_geo().boxed()
+        } else {
+            Just(None).boxed()
+        },
+    )
+        .prop_map(|(id, dims, conflict, gates, spans, geo)| Record {
+            id,
+            dims,
+            conflict,
+            gates,
+            spans,
+            geo,
+        })
 }
 
-/// Shards in priority order; each fills only the slots the previous left.
-/// An id already returned is skipped in later shards.
-fn reference(spec: &RequestSpec, shards: &[Vec<RecordSpec>]) -> Vec<Hit> {
-    let mut out: Vec<Hit> = Vec::new();
-    for shard in shards {
-        let remaining = usize::from(spec.k).saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        let mut hits: Vec<Hit> = shard
-            .iter()
-            .filter(|m| passes(spec, m) && !spec.exclude.contains(&m.id))
-            .filter(|m| !out.iter().any(|h| h.id == m.id))
-            .filter_map(|m| score(spec, m).map(|score| Hit { score, id: m.id }))
-            .collect();
-        hits.sort_by(Hit::rank_cmp);
-        hits.truncate(remaining);
-        out.extend(hits);
-    }
-    out
+fn arb_query(schema: Schema, shards: Vec<u32>) -> impl Strategy<Value = Query> {
+    let loc_strat = if schema.geo() {
+        prop_oneof![
+            Just((None, 0u32, false)),
+            Just((None, 5_000u32, false)),
+            (
+                (-MAX_LAT..=MAX_LAT, -MAX_LNG..=MAX_LNG).prop_map(Some),
+                prop_oneof![Just(0u32), 1_000u32..50_000],
+                any::<bool>(),
+            ),
+        ]
+        .boxed()
+    } else {
+        Just((None, 0u32, false)).boxed()
+    };
+
+    (
+        1u16..35,
+        arb_query_vec(usize::from(schema.dims())),
+        prop_oneof![Just(ShardMode::Priority), Just(ShardMode::Global)],
+        prop_oneof![
+            Just(ScanOrder::Auto),
+            Just(ScanOrder::DotFirst),
+            Just(ScanOrder::FilterFirst),
+        ],
+        vec(arb_gate(), usize::from(schema.gates())),
+        vec(arb_span_filter(), usize::from(schema.spans())),
+        arb_conflict_rule(),
+        loc_strat,
+        vec(small_id(), 0..6),
+    )
+        .prop_map(
+            move |(
+                k,
+                qvec,
+                shard_mode,
+                scan_order,
+                gates,
+                spans,
+                conflict,
+                (location, radius_m, missing_geo_passes),
+                exclude_ids,
+            )| Query {
+                schema,
+                k,
+                query: qvec,
+                shards: shards.clone(),
+                shard_mode,
+                scan_order,
+                gates,
+                spans,
+                conflict,
+                location,
+                radius_m,
+                missing_geo_passes,
+                exclude_set: None,
+                exclude_ids,
+            },
+        )
 }
 
-/// Keeps the last record per id, in first-seen order (what a valid batch is).
-fn unique(records: Vec<RecordSpec>) -> Vec<RecordSpec> {
-    let mut seen = BTreeMap::new();
-    let mut out: Vec<RecordSpec> = Vec::new();
+fn dedup_records(records: Vec<Record>) -> Vec<Record> {
+    let mut pos: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut out: Vec<Record> = Vec::new();
     for r in records {
-        if let Some(&i) = seen.get(&r.id) {
+        if let Some(&i) = pos.get(&r.id) {
             out[i] = r;
         } else {
-            seen.insert(r.id, out.len());
+            pos.insert(r.id, out.len());
             out.push(r);
         }
     }
     out
 }
 
-fn bytes(records: &[RecordSpec]) -> Vec<u8> {
-    records.iter().flat_map(RecordSpec::encode).collect()
-}
-
-// ---------------------------------------------------------------- properties
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
 
 proptest! {
     #![proptest_config(config())]
 
     #[test]
-    fn record_round_trips(r in record()) {
-        let p = parse(&r.encode()).unwrap();
-        prop_assert_eq!(p.id, r.id);
-        prop_assert_eq!(p.row.dims, r.dims);
-        prop_assert_eq!((p.conflict.has, p.conflict.rejects), (r.has, r.rejects));
-        prop_assert_eq!((p.meta.groups, p.meta.accepts), (r.groups, r.accepts));
-        prop_assert_eq!(p.meta.attrs, r.attrs);
-        prop_assert_eq!(p.meta.has_location(), r.location.is_some());
-    }
-
-    #[test]
-    fn request_round_trips(spec in request(vec![1, 7])) {
-        let bytes = spec.encode().unwrap();
-        let r = Request::parse(&bytes).unwrap();
-        prop_assert_eq!(r.k, usize::from(spec.k));
-        prop_assert_eq!(r.shards().collect::<Vec<_>>(), vec![1, 7]);
-        prop_assert_eq!(r.filters.ranges.to_vec(), spec.ranges.to_vec());
-        prop_assert_eq!(r.conflict.mode, spec.conflict);
-        prop_assert_eq!((r.filters.groups, r.filters.accepts), (spec.groups, spec.accepts));
-        for id in &spec.exclude {
-            prop_assert!(r.is_excluded(id));
-        }
-    }
-
-    #[test]
-    fn parsing_arbitrary_bytes_never_panics(junk in vec(any::<u8>(), 0..(3 * RECORD_LEN))) {
-        if let Ok(rec) = <&[u8; RECORD_LEN]>::try_from(junk.get(..RECORD_LEN).unwrap_or(&[])) {
-            let _ = parse(rec);
-        }
-        let _ = Request::parse(&junk);
-        let mut engine = Engine::new();
-        let h = engine.create_shard().unwrap();
-        let _ = engine.shard_mut(h).unwrap().load(&junk);
-        let _ = engine.shard_mut(h).unwrap().upsert(&junk);
-        let _ = engine.shard_mut(h).unwrap().remove(&junk);
-        let _ = engine.search(&junk);
-    }
-
-    #[test]
-    fn dot_equals_definition(d in dims(), q in query()) {
-        prop_assert_eq!(dot(&Row { dims: d }, &Weights::new(&q)), dot_reference(&d, &q));
-    }
-
-    #[test]
-    fn search_equals_brute_force(
-        first in vec(record(), 0..30),
-        second in vec(record(), 0..30),
-        spec in request(vec![]),
+    fn batch_and_query_survive_wire_round_trip(
+        (schema, recs, q) in arb_schema().prop_flat_map(|s| {
+            (Just(s), vec(arb_record(s), 0..16), arb_query(s, vec![1, 4]))
+        })
     ) {
-        let shards = [unique(first), unique(second)];
-        let mut engine = Engine::new();
-        let mut handles = Vec::new();
-        for items in &shards {
-            let h = engine.create_shard().unwrap();
-            engine.shard_mut(h).unwrap().load(&bytes(items)).unwrap();
-            handles.push(h);
+        let unique = dedup_records(recs);
+        let batch_bytes = encode_batch(schema, &unique).unwrap();
+        let (got_schema, got_recs) = decode_batch(&batch_bytes).unwrap();
+        prop_assert_eq!(got_schema, schema);
+        prop_assert_eq!(got_recs, unique);
+
+        let q_bytes = encode_query(&q).unwrap();
+        let got_q = decode_query(&q_bytes).unwrap();
+        prop_assert_eq!(got_q.schema, q.schema);
+        prop_assert_eq!(got_q.k, q.k);
+        prop_assert_eq!(got_q.shard_mode, q.shard_mode);
+        prop_assert_eq!(got_q.scan_order, q.scan_order);
+        prop_assert_eq!(got_q.gates, q.gates);
+        prop_assert_eq!(got_q.spans, q.spans);
+        prop_assert_eq!(got_q.conflict, q.conflict);
+        prop_assert_eq!(got_q.location, q.location);
+        prop_assert_eq!(got_q.radius_m, q.radius_m);
+        for id in &q.exclude_ids {
+            prop_assert!(got_q.exclude_ids.contains(id));
         }
-        let mut spec = spec;
-        spec.shards = handles;
-        let got = engine.search(&spec.encode().unwrap()).unwrap();
-        prop_assert_eq!(got, reference(&spec, &shards));
     }
 
-    /// A random sequence of operations, checked against a map from id to
-    /// record. Batches that contain a duplicate id must be refused and must
-    /// leave the shard unchanged.
     #[test]
-    fn updates_match_a_model(ops in vec((0u8..3, vec(record(), 0..8)), 1..12), probe in query()) {
-        let mut engine = Engine::new();
-        let h = engine.create_shard().unwrap();
-        let mut model: BTreeMap<Id, RecordSpec> = BTreeMap::new();
+    fn missing_spans_never_pass_required_filters(
+        lo in any::<i32>(),
+        hi in any::<i32>(),
+    ) {
+        let (a, b) = (lo.min(hi), lo.max(hi));
+        let span = Span::new(a, b).unwrap();
+        prop_assert!(!SpanFilter::required(span).allows(None));
+        prop_assert!(!SpanFilter::required(Span::ALL).allows(None));
+        prop_assert!(SpanFilter::optional(span).allows(None));
+        prop_assert!(SpanFilter::OPEN.allows(None));
+    }
+
+    #[test]
+    fn search_and_explain_match_oracle(
+        (schema, raw_s1, raw_s2, q_base, set_ids) in arb_schema().prop_flat_map(|s| {
+            (
+                Just(s),
+                vec(arb_record(s), 0..25),
+                vec(arb_record(s), 0..25),
+                arb_query(s, vec![]),
+                vec(small_id(), 0..5),
+            )
+        })
+    ) {
+        let s1_items = dedup_records(raw_s1);
+        let s2_items = dedup_records(raw_s2);
+        let mut engine = Engine::with_seed(0x1234_5678);
+        let h1 = engine.create_shard(schema).unwrap();
+        let h2 = engine.create_shard(schema).unwrap();
+        engine.shard_mut(h1).unwrap().load(&s1_items).unwrap();
+        engine.shard_mut(h2).unwrap().load(&s2_items).unwrap();
+
+        let ex_h = engine.create_exclusions().unwrap();
+        engine.exclusions_add(ex_h, &set_ids).unwrap();
+
+        let mut q = q_base;
+        q.shards = vec![h1, h2];
+        q.exclude_set = Some(ex_h);
+
+        let shards = [s1_items, s2_items];
+        let expected = reference_search(&q, &shards, &set_ids);
+        let got = engine.search(&q).unwrap();
+        prop_assert_eq!(&got, &expected);
+
+        for (pos, &h) in [h1, h2].iter().enumerate() {
+            for item in &shards[pos] {
+                let got_exp = engine.explain(&q, h, &item.id).unwrap().unwrap();
+                let exp_oracle = reference_explain(&q, &shards, Some(pos), item, &set_ids);
+                prop_assert_eq!(got_exp.eligible, exp_oracle.eligible);
+                prop_assert_eq!(got_exp.final_score, exp_oracle.final_score);
+                prop_assert_eq!(got_exp.gates_passed, exp_oracle.gates_passed);
+                prop_assert_eq!(got_exp.spans_passed, exp_oracle.spans_passed);
+                prop_assert_eq!(got_exp.distance_passed, exp_oracle.distance_passed);
+            }
+        }
+    }
+
+    #[test]
+    fn stateful_operations_match_btree_model(
+        (schema, ops, probe_qvec) in arb_schema().prop_flat_map(|s| {
+            (
+                Just(s),
+                vec((0u8..5, vec(arb_record(s), 0..8)), 1..14),
+                arb_query_vec(usize::from(s.dims())),
+            )
+        })
+    ) {
+        let mut engine = Engine::with_seed(999);
+        let h = engine.create_shard(schema).unwrap();
+        let mut model: BTreeMap<Id, Record> = BTreeMap::new();
 
         for (op, batch) in ops {
-            let has_duplicate = unique(batch.clone()).len() != batch.len();
-            let shard = engine.shard_mut(h).unwrap();
+            let has_batch_dup = dedup_records(batch.clone()).len() != batch.len();
             match op {
                 0 => {
-                    let result = shard.load(&bytes(&batch));
-                    prop_assert_eq!(result.is_err(), has_duplicate);
-                    if !has_duplicate {
+                    // load
+                    let res = engine.shard_mut(h).unwrap().load(&batch);
+                    prop_assert_eq!(res.is_err(), has_batch_dup);
+                    if !has_batch_dup {
                         model = batch.into_iter().map(|r| (r.id, r)).collect();
                     }
                 }
                 1 => {
-                    let result = shard.upsert(&bytes(&batch));
-                    prop_assert_eq!(result.is_err(), has_duplicate);
-                    if !has_duplicate {
+                    // upsert
+                    let res = engine.shard_mut(h).unwrap().upsert(&batch);
+                    prop_assert_eq!(res.is_err(), has_batch_dup);
+                    if !has_batch_dup {
                         model.extend(batch.into_iter().map(|r| (r.id, r)));
                     }
                 }
-                _ => {
-                    let ids: Vec<u8> = batch.iter().flat_map(|r| r.id).collect();
-                    let held = batch.iter().filter(|r| model.contains_key(&r.id)).map(|r| r.id).collect::<std::collections::BTreeSet<_>>();
-                    prop_assert_eq!(shard.remove(&ids).unwrap(), held.len());
+                2 => {
+                    // extend
+                    let overlaps_held = batch.iter().any(|r| model.contains_key(&r.id));
+                    let res = engine.shard_mut(h).unwrap().extend(&batch);
+                    prop_assert_eq!(res.is_err(), has_batch_dup || overlaps_held);
+                    if !has_batch_dup && !overlaps_held {
+                        model.extend(batch.into_iter().map(|r| (r.id, r)));
+                    }
+                }
+                3 => {
+                    // remove
+                    let ids: Vec<Id> = batch.iter().map(|r| r.id).collect();
+                    let held: BTreeSet<Id> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| model.contains_key(id))
+                        .collect();
+                    let removed = engine.shard_mut(h).unwrap().remove(&ids);
+                    prop_assert_eq!(removed, held.len());
                     for id in held {
                         model.remove(&id);
                     }
                 }
+                _ => {
+                    // staging swap_shard reload
+                    if !has_batch_dup {
+                        let staging = engine.create_shard(schema).unwrap();
+                        engine.shard_mut(staging).unwrap().load(&batch).unwrap();
+                        engine.swap_shard(h, staging).unwrap();
+                        model = batch.into_iter().map(|r| (r.id, r)).collect();
+                    }
+                }
             }
-            prop_assert_eq!(engine.shard(h).unwrap().len(), model.len());
 
-            // Every held item is returned exactly once, with the model's score.
+            prop_assert_eq!(engine.shard(h).unwrap().len(), model.len());
+            for (id, rec) in &model {
+                let fetched = engine.get_record(h, id).unwrap();
+                prop_assert_eq!(fetched.as_ref(), Some(rec));
+            }
+
             let k = u16::try_from(model.len().max(1)).unwrap();
-            let spec = RequestSpec::new(k, probe, vec![h]);
-            let items: Vec<RecordSpec> = model.values().copied().collect();
-            let got = engine.search(&spec.encode().unwrap()).unwrap();
-            prop_assert_eq!(got, reference(&spec, &[items]));
+            let q = Query::new(schema, k, probe_qvec.clone(), vec![h]);
+            let model_items: Vec<Record> = model.values().cloned().collect();
+            prop_assert_eq!(engine.search(&q).unwrap(), reference_search(&q, &[model_items], &[]));
         }
     }
 
-    /// Many equal scores, with and without a selective filter (which takes
-    /// the scan's other code path): ties must be broken by id, as in the
-    /// reference.
     #[test]
-    fn ties_are_broken_by_id(
-        items in vec((id(), 0i8..3, any::<bool>()), 1..40),
-        k in 1u16..20,
-        selective in any::<bool>(),
-    ) {
-        let records = unique(items.into_iter().map(|(id, v, in_range)| {
-            let mut r = RecordSpec::new(id, [v; DIMS]);
-            r.attrs[0] = if in_range { 0 } else { 100 };
-            r
-        }).collect());
-        let mut engine = Engine::new();
-        let h = engine.create_shard().unwrap();
-        engine.shard_mut(h).unwrap().load(&bytes(&records)).unwrap();
-        let mut spec = RequestSpec::new(k, [1; DIMS], vec![h]);
-        if selective {
-            spec.ranges[0] = Range { min: -10, max: 10, unknown_passes: false };
+    fn arbitrary_bytes_never_panic_in_wire_or_ffi(junk in vec(any::<u8>(), 0..600)) {
+        let _ = decode_batch(&junk);
+        let _ = decode_query(&junk);
+
+        let eng = u32::try_from(cm_engine_create(1, 2)).unwrap();
+        let sh = u32::try_from(cm_shard_create(eng, 128, 1, 4, 1)).unwrap();
+        if let Ok(len_u32) = u32::try_from(junk.len()) {
+            let ptr = cm_input(len_u32);
+            if !ptr.is_null() {
+                #[expect(unsafe_code, reason = "copying proptest junk bytes into cm_input")]
+                unsafe {
+                    core::ptr::copy_nonoverlapping(junk.as_ptr(), ptr, junk.len());
+                }
+                let _ = cm_shard_load(eng, sh);
+                let _ = cm_shard_extend(eng, sh);
+                let _ = cm_shard_upsert(eng, sh);
+                let _ = cm_shard_remove(eng, sh);
+                let _ = cm_search(eng);
+                let _ = cm_explain(eng, sh);
+            }
         }
-        let got = engine.search(&spec.encode().unwrap()).unwrap();
-        prop_assert_eq!(got, reference(&spec, &[records]));
+        let _ = cm_engine_drop(eng);
+        cm_release_buffers();
     }
 }

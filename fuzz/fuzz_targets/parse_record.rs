@@ -1,30 +1,18 @@
-//! Any 176-byte (at 128 lanes) input either fails to parse or round-trips
-//! exactly: parsing never panics and never changes a valid record.
+//! Fuzz `CMR2` batch and single-record wire parsing: never panics, and every
+//! accepted batch re-encodes to the exact input bytes.
 
 #![no_main]
 
-use compatmips::record::{RECORD_LEN, RecordSpec, parse};
+use compatmips::wire::{decode_batch, encode_batch};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Some(rec) = data.first_chunk::<RECORD_LEN>() else {
-        return;
-    };
-    if let Ok(p) = parse(rec) {
-        let spec = RecordSpec {
-            id: p.id,
-            dims: p.row.dims,
-            groups: p.meta.groups,
-            accepts: p.meta.accepts,
-            has: p.conflict.has,
-            rejects: p.conflict.rejects,
-            attrs: p.meta.attrs,
-            location: p.meta.has_location().then_some((p.meta.lat, p.meta.lng)),
-        };
+    if let Ok((schema, records)) = decode_batch(data) {
+        let reencoded = encode_batch(schema, &records).expect("decoded batch must re-encode");
         assert_eq!(
-            &spec.encode(),
-            rec,
-            "a valid record must re-encode to the same bytes"
+            reencoded.as_slice(),
+            data,
+            "canonical CMR2 round-trip must preserve exact bytes"
         );
     }
 });

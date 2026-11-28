@@ -1,10 +1,11 @@
-# The WebAssembly build uses 128-bit SIMD (supported by V8, so Node and Deno).
-# Native builds (tests) use the portable scalar path.
+# Enable 128-bit SIMD on WebAssembly targets (supported by V8, SpiderMonkey, JavaScriptCore and Wasmtime).
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
 
-# The property tests' random number generator (getrandom, via proptest) links
-# a Windows DLL with `dlltool` on the GNU toolchain, which isn't always
-# installed. The legacy backend links normally. Only dev-dependencies use it.
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]
+
+# Proptest's transitive `getrandom` crate links normally on Windows GNU with the legacy backend
+# when `dlltool` is absent. Only dev-dependencies use `getrandom`.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["--cfg", 'getrandom_backend="windows_legacy"']

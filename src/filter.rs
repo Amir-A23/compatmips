@@ -1,128 +1,145 @@
-//! Hard filters and the conflict rule.
-//!
-//! Everything here is reciprocal: an item is shown to the viewer only if
-//! each side is acceptable to the other.
-//!
-//! - Groups: the item must be in a group the viewer accepts, and the
-//!   viewer must be in a group the item accepts. (`u32::MAX` accepts
-//!   everyone; to make a gate one-sided, give the viewer every group.)
-//! - Ranges: each of the four numeric attributes may have a `[min, max]`.
-//!   Because the viewer writes the ranges, a range on the *item's* stored
-//!   value can express either direction: "rent at most my budget" (a max on
-//!   the item's rent) or "their budget at least my rent" (a min on the
-//!   item's budget).
-//! - Distance: within a radius of the viewer, on a sphere.
-//! - Conflicts: a trait one side refuses that the other side has. The
-//!   rule can lower the score by a fixed penalty or drop the item.
+//! Compiled query-side eligibility filters and two-way geographic radius checks.
 
-use crate::record::{ATTRS, Conflict, MAX_LAT, MAX_LNG, Meta, UNKNOWN};
+use crate::schema::{Gate, Geo, MAX_GATES, MAX_LAT, MAX_LNG, MAX_SPANS, Schema, Span, SpanFilter};
 
-/// Mean Earth radius in km (the haversine sphere).
+/// Mean Earth radius in km (haversine sphere).
 const EARTH_KM: f64 = 6_371.008_8;
-/// Distance slack, so rounding can only ever let an item through.
-const DISTANCE_SLACK_KM: f64 = 0.001;
-/// Km per degree of latitude, rounded down so boxes err wide.
+/// Slack in km (1 metre) so floating-point rounding errs slightly inclusive.
+pub(crate) const DISTANCE_SLACK_KM: f64 = 0.001;
+/// Conservative km per degree of latitude (rounded down so bounding boxes err wide).
 const KM_PER_DEG_LAT_MIN: f64 = 110.5;
-/// Km per degree of longitude at the equator, rounded down so boxes err wide.
+/// Conservative km per degree of longitude at the equator.
 const KM_PER_DEG_LNG_EQ: f64 = 111.0;
-/// Units per degree in stored coordinates.
+/// Stored coordinate units per degree (`1e-5` degrees).
 const UNITS_PER_DEG: f64 = 100_000.0;
 
-/// The viewer's distance filter.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Distance {
-    /// No distance filter.
-    Any,
-    /// Within a radius of the viewer.
-    Within(Radius),
-    /// A radius is set but the viewer has no location, so nothing passes.
-    Nobody,
+/// Great-circle distance in km between two `(lat, lng)` points in `1e-5` degrees.
+#[inline]
+pub fn haversine_km(lat1: i32, lng1: i32, lat2: i32, lng2: i32) -> f64 {
+    let r_lat1 = rad(lat1);
+    great_circle_km(r_lat1, rad(lng1), r_lat1.cos(), lat2, lng2)
 }
 
-/// A distance filter centred on the viewer.
-///
-/// A conservative integer bounding box rejects most far-away items before any
-/// trigonometry. It only rejects points that are certainly outside, so the
-/// haversine test decides every borderline case.
+/// Haversine distance from a point given in radians (with its latitude's
+/// cosine precomputed) to a point in `1e-5` degrees.
+#[inline]
+fn great_circle_km(lat1_rad: f64, lng1_rad: f64, cos_lat1: f64, lat2: i32, lng2: i32) -> f64 {
+    let lat2_rad = rad(lat2);
+    let half_dlat = (lat2_rad - lat1_rad) * 0.5;
+    let half_dlng = (rad(lng2) - lng1_rad) * 0.5;
+    let a = half_dlat.sin().powi(2) + cos_lat1 * lat2_rad.cos() * half_dlng.sin().powi(2);
+    2.0 * EARTH_KM * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// Precomputed integer bounding box + viewer trig constants for distance filtering.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Radius {
-    lat: f64,
-    lng: f64,
+pub(crate) struct ViewerOrigin {
+    lat_rad: f64,
+    lng_rad: f64,
     cos_lat: f64,
+    /// Present when the viewer sets `radius_m > 0`.
+    viewer_limit: Option<ViewerBox>,
+    missing_geo_passes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewerBox {
     max_km: f64,
     lat_box: (i64, i64),
-    /// `None` when the box would reach a pole or cross the antimeridian.
     lng_box: Option<(i64, i64)>,
 }
 
-impl Radius {
-    /// Centre (1e-5 degrees, as stored) and limit in metres.
-    pub fn new(lat: i32, lng: i32, radius_m: u32) -> Self {
-        let max_km = f64::from(radius_m) / 1_000.0 + DISTANCE_SLACK_KM;
-        let lat_deg = f64::from(lat) / UNITS_PER_DEG;
-        let dlat_deg = max_km / KM_PER_DEG_LAT_MIN;
-        let lat_box = (
-            units_floor(lat_deg - dlat_deg).max(-i64::from(MAX_LAT)),
-            units_ceil(lat_deg + dlat_deg).min(i64::from(MAX_LAT)),
-        );
-        // Longitude degrees shrink towards the poles: size the box for its
-        // most poleward latitude.
-        let far_lat = lat_deg.abs() + dlat_deg;
-        let lng_box = if far_lat < 89.0 {
-            let dlng_deg = max_km / (KM_PER_DEG_LNG_EQ * far_lat.to_radians().cos());
-            let lng_deg = f64::from(lng) / UNITS_PER_DEG;
-            let (lo, hi) = (
-                units_floor(lng_deg - dlng_deg),
-                units_ceil(lng_deg + dlng_deg),
+impl ViewerOrigin {
+    pub(crate) fn new(lat: i32, lng: i32, radius_m: u32, missing_geo_passes: bool) -> Self {
+        let viewer_limit = (radius_m > 0).then(|| {
+            let max_km = f64::from(radius_m) / 1_000.0 + DISTANCE_SLACK_KM;
+            let lat_deg = f64::from(lat) / UNITS_PER_DEG;
+            let dlat_deg = max_km / KM_PER_DEG_LAT_MIN;
+            let lat_box = (
+                units_floor(lat_deg - dlat_deg).max(-i64::from(MAX_LAT)),
+                units_ceil(lat_deg + dlat_deg).min(i64::from(MAX_LAT)),
             );
-            (lo >= -i64::from(MAX_LNG) && hi <= i64::from(MAX_LNG)).then_some((lo, hi))
-        } else {
-            None
-        };
+            let far_lat = lat_deg.abs() + dlat_deg;
+            let lng_box = if far_lat < 89.0 {
+                let dlng_deg = max_km / (KM_PER_DEG_LNG_EQ * far_lat.to_radians().cos());
+                let lng_deg = f64::from(lng) / UNITS_PER_DEG;
+                let (lo, hi) = (
+                    units_floor(lng_deg - dlng_deg),
+                    units_ceil(lng_deg + dlng_deg),
+                );
+                (lo >= -i64::from(MAX_LNG) && hi <= i64::from(MAX_LNG)).then_some((lo, hi))
+            } else {
+                None
+            };
+            ViewerBox {
+                max_km,
+                lat_box,
+                lng_box,
+            }
+        });
         let lat_rad = rad(lat);
         Self {
-            lat: lat_rad,
-            lng: rad(lng),
+            lat_rad,
+            lng_rad: rad(lng),
             cos_lat: lat_rad.cos(),
-            max_km,
-            lat_box,
-            lng_box,
+            viewer_limit,
+            missing_geo_passes,
         }
     }
 
-    /// Whether a point (1e-5 degrees) is within range: box first, then haversine.
     #[inline]
-    pub fn contains(&self, lat: i32, lng: i32) -> bool {
+    pub(crate) fn km_to(&self, lat: i32, lng: i32) -> f64 {
+        great_circle_km(self.lat_rad, self.lng_rad, self.cos_lat, lat, lng)
+    }
+
+    #[inline]
+    fn allows(&self, item: Option<Geo>) -> bool {
+        let Some(g) = item else {
+            return self.viewer_limit.is_none() || self.missing_geo_passes;
+        };
+        let item_has_limit = g.max_radius_m > 0;
+        match (self.viewer_limit, item_has_limit) {
+            (None, false) => true,
+            (Some(vbox), false) => self.within_box_and_km(&vbox, g.lat(), g.lng(), vbox.max_km),
+            (None, true) => {
+                let item_max_km = f64::from(g.max_radius_m) / 1_000.0 + DISTANCE_SLACK_KM;
+                self.km_to(g.lat(), g.lng()) <= item_max_km
+            }
+            (Some(vbox), true) => {
+                let item_max_km = f64::from(g.max_radius_m) / 1_000.0 + DISTANCE_SLACK_KM;
+                let max_km = vbox.max_km.min(item_max_km);
+                self.within_box_and_km(&vbox, g.lat(), g.lng(), max_km)
+            }
+        }
+    }
+
+    #[inline]
+    fn within_box_and_km(&self, vbox: &ViewerBox, lat: i32, lng: i32, max_km: f64) -> bool {
         let (lat_i, lng_i) = (i64::from(lat), i64::from(lng));
-        if lat_i < self.lat_box.0 || lat_i > self.lat_box.1 {
+        if lat_i < vbox.lat_box.0 || lat_i > vbox.lat_box.1 {
             return false;
         }
-        if let Some((lo, hi)) = self.lng_box
+        if let Some((lo, hi)) = vbox.lng_box
             && (lng_i < lo || lng_i > hi)
         {
             return false;
         }
-        self.km_to(lat, lng) <= self.max_km
-    }
-
-    /// Great-circle distance in km from the centre.
-    pub fn km_to(&self, lat: i32, lng: i32) -> f64 {
-        let lat2 = rad(lat);
-        let half_dlat = (lat2 - self.lat) * 0.5;
-        let half_dlng = (rad(lng) - self.lng) * 0.5;
-        let a = half_dlat.sin().powi(2) + self.cos_lat * lat2.cos() * half_dlng.sin().powi(2);
-        2.0 * EARTH_KM * a.clamp(0.0, 1.0).sqrt().asin()
+        self.km_to(lat, lng) <= max_km
     }
 }
 
-/// Degrees → stored units, rounded down, with one unit of margin.
-#[allow(clippy::cast_possible_truncation)] // |deg| is a few hundred at most
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "|deg * 1e5| <= ~3.6e7 fits easily in i64"
+)]
 fn units_floor(deg: f64) -> i64 {
     (deg * UNITS_PER_DEG).floor() as i64 - 1
 }
 
-/// Degrees → stored units, rounded up, with one unit of margin.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "|deg * 1e5| <= ~3.6e7 fits easily in i64"
+)]
 fn units_ceil(deg: f64) -> i64 {
     (deg * UNITS_PER_DEG).ceil() as i64 + 1
 }
@@ -131,154 +148,186 @@ fn rad(units: i32) -> f64 {
     (f64::from(units) / UNITS_PER_DEG).to_radians()
 }
 
-/// An inclusive range on one attribute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Range {
-    /// Smallest value allowed.
-    pub min: i32,
-    /// Largest value allowed.
-    pub max: i32,
-    /// Whether an item with this attribute unknown passes.
-    pub unknown_passes: bool,
-}
-
-impl Range {
-    /// No constraint.
-    pub const OPEN: Self = Self {
-        min: i32::MIN,
-        max: i32::MAX,
-        unknown_passes: true,
-    };
-
-    /// Whether this range constrains anything.
-    pub const fn is_open(&self) -> bool {
-        self.min == i32::MIN && self.max == i32::MAX && self.unknown_passes
-    }
-
-    /// Whether a stored value passes.
-    #[inline]
-    pub const fn allows(&self, v: i32) -> bool {
-        if v == UNKNOWN {
-            self.unknown_passes
-        } else {
-            self.min <= v && v <= self.max
-        }
-    }
-}
-
-/// The request's hard filters, with the viewer fields they need.
+/// Compiled distance rule for a single query.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Filters {
-    /// The viewer's groups.
-    pub groups: u32,
-    /// Groups the viewer accepts.
-    pub accepts: u32,
-    /// One range per attribute.
-    pub ranges: [Range; ATTRS],
-    /// Distance from the viewer.
-    pub distance: Distance,
-    /// Whether items with no location pass a distance filter.
-    pub location_unknown_passes: bool,
+pub(crate) enum DistanceRule {
+    /// Schema has `geo == false`.
+    Disabled,
+    /// Viewer has no location and `radius_m == 0`; only items with `max_radius_m == 0` pass.
+    NoViewerOrigin,
+    /// Viewer requested `radius_m > 0` without providing a location; nothing passes.
+    Nobody,
+    /// Viewer provided a location (with optional `radius_m`).
+    Origin(ViewerOrigin),
 }
 
-impl Filters {
-    /// Filters that let everything through.
-    pub const OPEN: Self = Self {
-        groups: u32::MAX,
-        accepts: u32::MAX,
-        ranges: [Range::OPEN; ATTRS],
-        distance: Distance::Any,
-        location_unknown_passes: false,
-    };
-
-    /// Whether the request has filters selective enough that checking the
-    /// filter fields before the dot product saves work.
-    #[inline]
-    pub fn has_selective_filter(&self) -> bool {
-        !matches!(self.distance, Distance::Any) || self.ranges.iter().any(|r| !r.is_open())
-    }
-
-    /// Whether an item passes every hard filter.
-    #[inline]
-    pub fn passes(&self, m: &Meta) -> bool {
-        self.groups_ok(m) && self.ranges_ok(m) && self.distance_ok(m)
-    }
-
-    /// Both ways: the viewer accepts the item's group, and the item accepts
-    /// the viewer's.
-    #[inline]
-    fn groups_ok(&self, m: &Meta) -> bool {
-        m.groups & self.accepts != 0 && self.groups & m.accepts != 0
-    }
-
-    fn ranges_ok(&self, m: &Meta) -> bool {
-        self.ranges.iter().zip(&m.attrs).all(|(r, &v)| r.allows(v))
-    }
-
-    fn distance_ok(&self, m: &Meta) -> bool {
-        match self.distance {
-            Distance::Any => true,
-            Distance::Nobody => false,
-            Distance::Within(r) => {
-                if m.has_location() {
-                    r.contains(m.lat, m.lng)
-                } else {
-                    self.location_unknown_passes
-                }
+impl DistanceRule {
+    pub(crate) fn compile(
+        schema: Schema,
+        location: Option<(i32, i32)>,
+        radius_m: u32,
+        missing_geo_passes: bool,
+    ) -> Self {
+        if !schema.geo() {
+            return Self::Disabled;
+        }
+        match (location, radius_m) {
+            (None, 0) => Self::NoViewerOrigin,
+            (None, _) => Self::Nobody,
+            (Some((lat, lng)), r) => {
+                Self::Origin(ViewerOrigin::new(lat, lng, r, missing_geo_passes))
             }
         }
     }
-}
 
-/// What the conflict rule does to a conflicting item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConflictMode {
-    /// Conflicts are ignored.
-    Off,
-    /// Subtract this (≥ 0) from the score.
-    Penalty(i32),
-    /// Drop the item.
-    Exclude,
-}
-
-/// The viewer's side of the conflict rule.
-///
-/// A conflict is a trait the viewer refuses that the item has, or a trait the
-/// item refuses that the viewer has. Checking it is two ANDs and an OR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConflictRule {
-    /// Traits the viewer has.
-    pub has: u64,
-    /// Traits the viewer refuses.
-    pub rejects: u64,
-    /// What a conflict does.
-    pub mode: ConflictMode,
-}
-
-impl ConflictRule {
-    /// No conflict rule.
-    pub const OFF: Self = Self {
-        has: 0,
-        rejects: 0,
-        mode: ConflictMode::Off,
-    };
-
-    /// Whether the item and the viewer conflict.
     #[inline]
-    pub const fn conflicts(&self, c: Conflict) -> bool {
-        (c.has & self.rejects) | (c.rejects & self.has) != 0
+    pub(crate) fn allows(&self, item: Option<Geo>) -> bool {
+        match self {
+            Self::Disabled => true,
+            Self::Nobody => false,
+            Self::NoViewerOrigin => item.is_none_or(|g| g.max_radius_m == 0),
+            Self::Origin(origin) => origin.allows(item),
+        }
     }
 
-    /// The item's score after the rule, or `None` if it's dropped.
     #[inline]
-    pub fn apply(&self, c: Conflict, score: i32) -> Option<i32> {
-        match self.mode {
-            ConflictMode::Off => Some(score),
-            ConflictMode::Penalty(p) => {
-                // Branch-free: conflicts are unpredictable from item to item.
-                Some(score.saturating_sub(p * i32::from(self.conflicts(c))))
-            }
-            ConflictMode::Exclude => (!self.conflicts(c)).then_some(score),
+    pub(crate) fn distance_km(&self, item: Option<Geo>) -> Option<f64> {
+        match (self, item) {
+            (Self::Origin(origin), Some(g)) => Some(origin.km_to(g.lat(), g.lng())),
+            _ => None,
+        }
+    }
+
+    /// Whether passing items may incur haversine trigonometry.
+    #[inline]
+    pub(crate) const fn uses_trig(&self) -> bool {
+        matches!(
+            self,
+            Self::Origin(ViewerOrigin {
+                viewer_limit: Some(_),
+                ..
+            })
+        )
+    }
+}
+
+/// Per-check results for one item, produced by [`CompiledFilters::report`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilterReport {
+    /// One entry per gate in `0..schema.gates()`.
+    pub(crate) gates: Vec<bool>,
+    /// One entry per span slot in `0..schema.spans()`.
+    pub(crate) spans: Vec<bool>,
+    /// Whether the geographic distance rule passed.
+    pub(crate) distance: bool,
+}
+
+impl FilterReport {
+    /// Whether every check passed (what [`CompiledFilters::passes`] returns).
+    pub(crate) fn all_passed(&self) -> bool {
+        self.distance && self.gates.iter().all(|&ok| ok) && self.spans.iter().all(|&ok| ok)
+    }
+}
+
+/// Stack-allocated compiled hard filters for fast inner-loop evaluation.
+///
+/// [`CompiledFilters::passes`] (search) and [`CompiledFilters::report`]
+/// (`explain`) apply the same three checks: gates, span slots, then distance.
+/// A new kind of filter must be added to both; the
+/// `passes_agrees_with_report` test checks they stay in step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompiledFilters {
+    gates: [Gate; MAX_GATES as usize],
+    gate_count: usize,
+    any_gate_constrained: bool,
+    spans: [SpanFilter; MAX_SPANS as usize],
+    span_count: usize,
+    any_span_constrained: bool,
+    pub(crate) distance: DistanceRule,
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "gate_count <= MAX_GATES and span_count <= MAX_SPANS are asserted in new"
+)]
+impl CompiledFilters {
+    pub(crate) fn new(
+        schema: Schema,
+        gates: &[Gate],
+        spans: &[SpanFilter],
+        location: Option<(i32, i32)>,
+        radius_m: u32,
+        missing_geo_passes: bool,
+    ) -> Self {
+        assert!(
+            gates.len() <= usize::from(MAX_GATES) && spans.len() <= usize::from(MAX_SPANS),
+            "validated gate and span counts"
+        );
+        let mut gate_arr = [Gate::OPEN; MAX_GATES as usize];
+        gate_arr[..gates.len()].copy_from_slice(gates);
+        let mut span_arr = [SpanFilter::OPEN; MAX_SPANS as usize];
+        span_arr[..spans.len()].copy_from_slice(spans);
+        Self {
+            gates: gate_arr,
+            gate_count: gates.len(),
+            // Even `Gate::OPEN` rejects an item with `groups == 0` or `accepts == 0`,
+            // so gates are always evaluated; this flag only guides `ScanOrder::Auto`.
+            any_gate_constrained: gates.iter().any(|g| !g.is_open()),
+            spans: span_arr,
+            span_count: spans.len(),
+            any_span_constrained: spans.iter().any(|s| !s.is_open()),
+            distance: DistanceRule::compile(schema, location, radius_m, missing_geo_passes),
+        }
+    }
+
+    /// Whether any filter could plausibly reject enough items to justify probing.
+    #[inline]
+    pub(crate) const fn worth_probing(&self) -> bool {
+        self.any_gate_constrained
+            || self.any_span_constrained
+            || !matches!(self.distance, DistanceRule::Disabled)
+    }
+
+    /// Whether an item passes every hard filter. `span(slot)` reads the item's
+    /// span slots and `geo()` its location, each only if needed.
+    #[inline]
+    pub(crate) fn passes(
+        &self,
+        item_gates: &[Gate],
+        span: impl Fn(usize) -> Option<Span>,
+        geo: impl FnOnce() -> Option<Geo>,
+    ) -> bool {
+        self.gates[..self.gate_count]
+            .iter()
+            .zip(item_gates)
+            .all(|(&q, &it)| q.matches(it))
+            && (!self.any_span_constrained
+                || self.spans[..self.span_count]
+                    .iter()
+                    .enumerate()
+                    .all(|(slot, q)| q.allows(span(slot))))
+            && self.distance.allows(geo())
+    }
+
+    /// The result of every check for one item, for `explain`.
+    pub(crate) fn report(
+        &self,
+        item_gates: &[Gate],
+        span: impl Fn(usize) -> Option<Span>,
+        geo: Option<Geo>,
+    ) -> FilterReport {
+        FilterReport {
+            gates: self.gates[..self.gate_count]
+                .iter()
+                .zip(item_gates)
+                .map(|(&q, &it)| q.matches(it))
+                .collect(),
+            spans: self.spans[..self.span_count]
+                .iter()
+                .enumerate()
+                .map(|(slot, q)| q.allows(span(slot)))
+                .collect(),
+            distance: self.distance.allows(geo),
         }
     }
 }
@@ -287,124 +336,95 @@ impl ConflictRule {
 mod tests {
     use super::*;
 
-    fn meta() -> Meta {
-        Meta {
-            groups: 0b01,
-            accepts: 0b10,
-            attrs: [1_000, UNKNOWN, 5, 0],
-            lat: 315_000,
-            lng: 10_169_000,
+    #[test]
+    fn two_way_distance_enforces_both_radii() {
+        let schema = Schema::DEFAULT;
+        // ~1.11 km apart along latitude.
+        let origin = (315_000, 10_169_000);
+        let item_near_strict = Geo::new(316_000, 10_169_000, 500); // 500 m item cap: too far
+        let item_near_wide = Geo::new(316_000, 10_169_000, 2_000); // 2 km item cap: within range
+        let item_near_open = Geo::point(316_000, 10_169_000);
+
+        // Viewer allows 5 km, but item_near_strict only travels 500 m.
+        let rule = DistanceRule::compile(schema, Some(origin), 5_000, false);
+        assert!(!rule.allows(item_near_strict));
+        assert!(rule.allows(item_near_wide));
+        assert!(rule.allows(item_near_open));
+
+        // The viewer sets no radius (0), so the item's own max_radius_m still applies.
+        let viewer_open = DistanceRule::compile(schema, Some(origin), 0, false);
+        assert!(!viewer_open.allows(item_near_strict));
+        assert!(viewer_open.allows(item_near_wide));
+        assert!(viewer_open.allows(None));
+
+        // Viewer provides no location at all: items requiring a radius cannot match.
+        let no_loc = DistanceRule::compile(schema, None, 0, false);
+        assert!(!no_loc.allows(item_near_wide));
+        assert!(no_loc.allows(item_near_open));
+        assert!(no_loc.allows(None));
+    }
+
+    #[test]
+    fn passes_agrees_with_report() {
+        let schema = Schema::new(32, 2, 3, true).unwrap_or(Schema::DEFAULT);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut pick = |n: u64| next() % n;
+        let gate = |bits: u64| Gate {
+            groups: u32::try_from(bits & 0b111).unwrap_or(1),
+            accepts: u32::try_from((bits >> 3) & 0b111).unwrap_or(1),
+        };
+        for _ in 0..2_000 {
+            let q_gates = [gate(pick(64)), gate(pick(64))];
+            let mut q_spans = [SpanFilter::OPEN; 3];
+            for sf in &mut q_spans {
+                if pick(2) == 0 {
+                    let lo = i32::try_from(pick(10)).unwrap_or(0);
+                    *sf = SpanFilter {
+                        span: Span::new(lo, lo + 3),
+                        missing_passes: pick(2) == 0,
+                    };
+                }
+            }
+            let location = (pick(4) != 0).then_some((315_000, 10_169_000));
+            let radius_m = u32::try_from(pick(3) * 1_000).unwrap_or(0);
+            let filters =
+                CompiledFilters::new(schema, &q_gates, &q_spans, location, radius_m, pick(2) == 0);
+
+            let item_gates = [gate(pick(64)), gate(pick(64))];
+            let item_spans: Vec<Option<Span>> = (0..3)
+                .map(|_| (pick(4) != 0).then(|| Span::exact(i32::try_from(pick(14)).unwrap_or(0))))
+                .collect();
+            let geo = (pick(3) != 0)
+                .then(|| {
+                    let dlat = i32::try_from(pick(2_000)).unwrap_or(0);
+                    Geo::new(
+                        315_000 + dlat,
+                        10_169_000,
+                        u32::try_from(pick(2) * 900).unwrap_or(0),
+                    )
+                })
+                .flatten();
+            let span = |slot: usize| item_spans.get(slot).copied().flatten();
+            assert_eq!(
+                filters.passes(&item_gates, span, || geo),
+                filters.report(&item_gates, span, geo).all_passed()
+            );
         }
     }
 
     #[test]
-    fn groups_are_checked_both_ways() {
-        let mut f = Filters::OPEN;
-        f.groups = 0b10;
-        f.accepts = 0b01;
-        assert!(f.passes(&meta()));
-        f.accepts = 0b10; // the viewer doesn't accept the item's group
-        assert!(!f.passes(&meta()));
-        f.accepts = 0b01;
-        f.groups = 0b01; // the item doesn't accept the viewer's group
-        assert!(!f.passes(&meta()));
-    }
+    fn antimeridian_and_polar_boxes_do_not_false_reject() {
+        let schema = Schema::DEFAULT;
+        let polar = DistanceRule::compile(schema, Some((8_990_000, 17_999_000)), 50_000, false);
+        assert!(polar.allows(Geo::point(8_995_000, -17_999_000)));
 
-    #[test]
-    fn ranges_and_unknown_values() {
-        let mut f = Filters::OPEN;
-        f.ranges[0] = Range {
-            min: 0,
-            max: 1_000,
-            unknown_passes: false,
-        };
-        assert!(f.passes(&meta()));
-        f.ranges[0].max = 999;
-        assert!(!f.passes(&meta()));
-        f.ranges[0] = Range::OPEN;
-        f.ranges[1] = Range {
-            min: 0,
-            max: 10,
-            unknown_passes: false,
-        };
-        assert!(!f.passes(&meta()), "unknown fails unless allowed");
-        f.ranges[1].unknown_passes = true;
-        assert!(f.passes(&meta()));
-        assert!(f.has_selective_filter());
-    }
-
-    #[test]
-    fn distance_with_box_and_haversine() {
-        // 0.01 degrees of latitude is about 1.11 km.
-        let r = Radius::new(315_000, 10_169_000, 1_200);
-        assert!(r.contains(316_000, 10_169_000));
-        assert!(!r.contains(317_000, 10_169_000));
-        assert!((r.km_to(316_000, 10_169_000) - 1.112).abs() < 0.01);
-
-        let mut f = Filters::OPEN;
-        f.distance = Distance::Within(r);
-        let mut far = meta();
-        far.lat = UNKNOWN;
-        far.lng = UNKNOWN;
-        assert!(!f.passes(&far));
-        f.location_unknown_passes = true;
-        assert!(f.passes(&far));
-        f.distance = Distance::Nobody;
-        assert!(!f.passes(&meta()));
-    }
-
-    #[test]
-    fn distance_near_poles_and_antimeridian() {
-        let r = Radius::new(8_990_000, 17_999_000, 50_000);
-        assert!(
-            r.contains(8_995_000, -17_999_000),
-            "across the antimeridian near the pole"
-        );
-        let r = Radius::new(0, 17_999_900, 1_000);
-        assert!(
-            r.contains(0, -17_999_900),
-            "0.0002 degrees (about 22 m) across the antimeridian"
-        );
-    }
-
-    #[test]
-    fn conflict_rule() {
-        let item = Conflict {
-            has: 0b100,
-            rejects: 0b001,
-        };
-        let penalty = ConflictRule {
-            has: 0,
-            rejects: 0b100,
-            mode: ConflictMode::Penalty(40),
-        };
-        assert_eq!(
-            penalty.apply(item, 100),
-            Some(60),
-            "viewer refuses what the item has"
-        );
-        let other_way = ConflictRule {
-            has: 0b001,
-            rejects: 0,
-            mode: ConflictMode::Exclude,
-        };
-        assert_eq!(
-            other_way.apply(item, 100),
-            None,
-            "item refuses what the viewer has"
-        );
-        let clear = ConflictRule {
-            has: 0b010,
-            rejects: 0b010,
-            mode: ConflictMode::Exclude,
-        };
-        assert_eq!(clear.apply(item, 100), Some(100));
-        assert_eq!(ConflictRule::OFF.apply(item, i32::MIN), Some(i32::MIN));
-        let big = ConflictRule {
-            has: 0,
-            rejects: 0b100,
-            mode: ConflictMode::Penalty(i32::MAX),
-        };
-        assert_eq!(big.apply(item, i32::MIN + 5), Some(i32::MIN), "saturates");
+        let anti = DistanceRule::compile(schema, Some((0, 17_999_900)), 1_000, false);
+        assert!(anti.allows(Geo::point(0, -17_999_900)));
     }
 }

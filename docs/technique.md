@@ -1,215 +1,116 @@
-# The technique: compatibility scores as K-MIPS
+# Technique: Pairwise Compatibility Scores as K-MIPS
 
-This note explains how to take a pairwise compatibility score, the kind a
-reciprocal recommender uses ("how well would these two people live together,
-work together, get on?"), and serve it with an exact top-k inner-product search.
-compatmips is the search. This is how to build its inputs.
+This guide explains how to turn a domain-specific reciprocal compatibility score ("how well would these two people live together, work together, or mentor each other?") into inputs for `compatmips`.
 
-`examples/fit-and-search.mjs` runs every step below on synthetic data.
+[examples/fit-and-search.mjs](../examples/fit-and-search.mjs) runs every step below end to end on synthetic profiles, and [examples/domains.mjs](../examples/domains.mjs) shows concrete schemas for housemates, jobs, and mentoring.
 
-## 1. The problem
+## 1. The Retrieval Problem
 
-A reciprocal recommender ranks people for people. For a viewer `a`, it wants
-the `k` items `b` with the highest `S(a, b)`, among those where each side is
-acceptable to the other.
+A reciprocal recommender ranks people (or roles) for a viewing party `a`. Among candidates `b` where both sides satisfy each other's hard requirements, we want the `k` items with the highest compatibility score `S(a, b)`.
 
-The obvious way is to compute `S(a, b)` for every `b`. That's fine for
-thousands of items, but a realistic `S` is a query with joins, lookups and
-branches. At a hundred thousand items per viewer per page load it's too slow.
+Evaluating a rich `S(a, b)` with lookups, branches, and non-linear curves across hundreds of thousands of candidates on every request is too slow. Standard approximate vector indexes also fit poorly:
 
-The usual fixes don't fit well:
+* Similarity search finds lookalikes, not complements. Two tidy housemates get along, as do an early riser and a night owl who never compete for the kitchen, or a hiring manager and a candidate.
+* Graph ANN indexes degrade under heavy two-sided filtering. When reciprocal rules filter out 90% of neighbors, graph traversal loses recall unpredictably.
 
-- Clustering finds items that are *alike*. Compatible isn't the same as
-  alike: two tidy people get on, but so do an early riser and a night owl who
-  never clash over the bathroom.
-- Learned embeddings need interaction data you may not have yet, and they
-  learn attraction rather than the rules you actually want to apply.
+The approach used here keeps your exact scoring logic intact:
 
-The idea here: keep your own score, approximate it with something a dot
-product computes exactly, scan everything with SIMD, then rescore a small
-shortlist with the real score.
+1. Approximate the smooth part of `S(a, b)` with a bilinear/quadratic surrogate that a dot product computes exactly.
+2. Enforce hard eligibility rules and boolean deal-breakers exactly during a single SIMD scan.
+3. Rescore the returned top-`k` shortlist (`k = 100..200`) with your full `S(a, b)`.
 
-## 2. A surrogate the dot product can compute
+## 2. Expanding Compatibility Terms Into a Dot Product
 
-Write the score as a sum of a few kinds of term. Each is common in
-compatibility scoring, and each expands into products of one number from `a`
-and one number from `b`.
+Write the smooth surrogate as a sum of common compatibility terms:
 
 ```
-S(a,b) = − Σ_k m_k (x_a,k − x_b,k)²              differences in traits
-         − Σ_c f_c (h_a,c · s_b,c + h_b,c · s_a,c)  friction, both ways: my habit × your sensitivity
-         − g ((e_a − e_b)² + (n_a − n_b)²)          squared distance
-         + p · u_a · u_b                            shared needs (both want X)
+S(a, b) = - sum_m w_m (x_a,m - x_b,m)^2                 trait differences
+          - sum_c f_c (h_a,c * s_b,c + h_b,c * s_a,c)   two-way friction (habit * sensitivity)
+          - g ((e_a - e_b)^2 + (n_a - n_b)^2)           squared local distance
+          + sum_j p_j (u_a,j * u_b,j)                   shared binary preferences
 ```
 
-- `x`: traits on a common scale (tidiness, noise, schedule).
-- `h`, `s`: per category, how much someone *does* something and how much it
-  *bothers* them.
-- `e`, `n`: position (km east and north of a local origin, scaled).
-- `u`: 0/1 needs.
-- `m, f, g, p ≥ 0`: weights.
+Expand each squared difference `(x_a - x_b)^2 = x_a^2 - 2 x_a x_b + x_b^2`:
 
-This is symmetric: `S(a,b) = S(b,a)`. That matters for a reciprocal
-recommender, because both people see the same number.
+* `x_a^2` depends only on the viewer `a`. Being constant across all candidates `b`, it does not change `a`'s ranking and can be dropped.
+* `x_b^2` depends only on the candidate `b`. Sum *all* candidate-only terms ahead of time into a single scalar bias lane `A_b`, paired with `-1` in the query vector.
+* `-2 w_m x_a x_b` is a single product of one viewer number and one candidate number.
 
-### The expansion
+Thus `S(a, b) = dot(q_a, c_b) + K(a)` with no approximation to the surrogate:
 
-Each squared difference splits into three parts:
+| Term kind | Candidate lane(s) `c_b` | Query lane(s) `q_a` | Vector lanes used |
+|---|---|---|---|
+| Symmetric trait difference | `x_b,m` | `2 w_m x_a,m` | `1` lane per trait |
+| Shared binary need | `u_b,j` | `p_j u_a,j` | `1` lane per need |
+| One-sided XOR mismatch `(u_a xor u_b)` | `u_b,j` (plus `+u_b,j` into `A_b`) | `-2 w u_a,j` | `1` lane per feature |
+| Asymmetric habit × sensitivity | `[s_b,c, h_b,c]` | `[-f_c h_a,c, -f_c s_a,c]` | `2` lanes per category |
+| Local planar distance | `[e_b, n_b]` (plus `g(e_b^2 + n_b^2)` into `A_b`) | `[2 g e_a, 2 g n_a]` | `2` lanes total |
+| Candidate-only quadratic bias | `A_b = sum w_m x_b,m^2 + ...` | `-1` | `1` lane total (shared) |
 
-```
-(x_a − x_b)² = x_a² − 2 x_a x_b + x_b²
-```
+### Budgeting Vector Lanes
 
-- `x_a²` depends only on the viewer. It's the same for every candidate, so it
-  can't change the viewer's ranking, and we drop it.
-- `x_b²` depends only on the candidate. All such terms are summed ahead of
-  time into one bias number per candidate, `A_b`.
-- `x_a x_b` is a product of one viewer number and one candidate number, which
-  is exactly what a dot product computes.
+Keep the distinction between graded traits and boolean deal-breakers clear when sizing the schema's `dims` (`32..=256` in multiples of 32):
 
-So:
+* Graded asymmetric traits ("how much I do X" × "how much X bothers you") cost 2 vector lanes per category. Sixty-four such graded categories would consume 128 lanes by themselves.
+* Symmetric traits and shared needs cost 1 vector lane each, plus 1 shared bias lane `A_b` for the entire vector.
+* Boolean deal-breakers or flat-penalty clashes ("if either side smokes and the other refuses smokers, drop or demote by a fixed step") cost 0 vector lanes; put them in the 64-bit `Conflict` mask instead.
 
-```
-S(a,b) = q_a · c_b + K(a)          K(a) depends on a only
-```
+## 3. Fitting Surrogate Weights
 
-with
+When your real score uses non-quadratic shapes (`|x_a - x_b|^1.4`, `max(...)`, distance plateaus, or lookup tables), fit the surrogate weights empirically:
 
-| candidate `c_b` | query `q_a` | from |
-|---|---|---|
-| `x_b,k` | `2 m_k x_a,k` | trait differences |
-| `s_b,c` | `−f_c h_a,c` | my habit × your sensitivity |
-| `h_b,c` | `−f_c s_a,c` | your habit × my sensitivity |
-| `e_b`, `n_b` | `2g e_a`, `2g n_a` | distance |
-| `u_b` | `p u_a` | shared needs |
-| `A_b = Σ m_k x_b,k² + g (e_b² + n_b²)` | `−1` | the candidate-only terms |
+1. Sample 20,000–50,000 eligible, non-conflicting pairs `(a, b)` from your population.
+2. Evaluate the surrogate basis terms and the true score `y = S(a, b)` on each pair.
+3. Solve ridge regression `theta = (X^T X + lambda I)^(-1) X^T y` and clamp weights to `>= 0` so differences never invert sign.
+4. Exclude pairs eliminated by hard eligibility rules or capped by deal-breakers so regression capacity focuses on competing candidates.
+5. Verify algebraically before quantization that `dot(q_a, c_b) - surrogate(a, b)` is constant across `b` for any fixed `a`.
 
-Ranking by `q_a · c_b` is therefore exactly ranking by `S(a,b)`. Nothing is
-approximated yet.
+If cross-feature interactions matter (for example `tidiness * guest_frequency`), fit a bilinear matrix `W` and emit `q_a = W x_a` directly.
 
-A one-sided need ("I need X, you don't") also fits: `(u_a xor u_b) = u_a + u_b − 2 u_a u_b`
-is a viewer term, a candidate term (into `A_b`) and a product.
+## 4. Modeling Hard Rules and Deal-Breakers
 
-What doesn't fit: `min`, `max`, `abs`, thresholds, caps ("at most 45 if
-there's a deal breaker"), and anything that multiplies three or more
-quantities. Those are handled in two ways: hard rules go into compatmips's filters
-and conflict masks (section 4), and the rest is left to the exact rescore
-(section 5).
+Operations that a dot product cannot represent (conjunctions, interval bounds, great-circle cutoffs and boolean `OR` caps) go into the schema's non-vector fields:
 
-## 3. Fitting the weights
+### Set Gates (`0..=4` Conjunctive Gates)
+Each `Gate` stores `(groups: u32, accepts: u32)` and checks `item.groups & viewer.accepts != 0 && viewer.groups & item.accepts != 0`. Because every configured gate must pass, put independent categorical axes in separate gates:
+* Gate 0: market side (`Candidate` vs. `Job`, or `Mentor` vs. `Mentee`).
+* Gate 1: spoken language (`EN | FR | ES`, where one shared language suffices within Gate 1).
+* Gate 2: visa / work-authorization compatibility.
 
-Your real score is usually not exactly this surrogate. It may use absolute
-differences, a `max`, plateaus, caps, or a hand-tuned lookup. Fit the
-surrogate's weights to it:
+### Closed-Interval Spans (`0..=16` Slots)
+Every span slot checks closed-interval overlap `item.lo <= query.hi && query.lo <= item.hi`. Note the difference between 1-slot and 2-slot patterns:
 
-1. Sample pairs `(a, b)`: tens of thousands, from the population you'll serve.
-2. For each pair, compute the feature terms (`−(x_a,k − x_b,k)²`, `−(h_a s_b + h_b s_a)`, …)
-   and the real score `y`.
-3. Solve ridge regression: `θ = (XᵀX + λI)⁻¹ Xᵀy`. With a few dozen features
-   this is a small linear system; the example solves it in plain JavaScript.
-4. Clamp the weights to `≥ 0`, so each term keeps its meaning (a trait
-   difference should never *raise* the score).
-5. Report R² and, better, the recall you care about (section 6). R² on
-   pairs is a proxy; recall of the top `k` is the goal.
+1. Symmetric band overlap (1 span slot):
+   Both parties express an acceptable interval and any overlap qualifies.
+   * Compensation: Job offers `[145_000, 175_000]`; candidate asks `[160_000, 190_000]` -> overlaps on `[160_000, 175_000]` (1 slot).
+   * Availability / lease dates: Room available `[day 150, day 190]`; tenant moving `[day 160, day 180]` (1 slot).
+2. Asymmetric point-in-range in both directions (2 span slots):
+   Each party has a fixed scalar value *and* an acceptable range for the counterpart's value (for example age `28`, accepting `[25, 35]`).
+   * Slot A (candidate's value in viewer's range): Candidate stores `Span::exact(cand_age)` (`[30, 30]`); viewer queries `Span::new(viewer_min, viewer_max)` (`[25, 35]`).
+   * Slot B (viewer's value in candidate's range): Candidate stores `Span::new(cand_min, cand_max)` (`[24, 32]`); viewer queries `Span::exact(viewer_age)` (`[28, 28]`).
+   With `MAX_SPANS = 16`, a single schema can hold up to 8 full two-way point-in-range preferences (or any mix of 1-slot bands, 1-way bounds, and 2-slot pairs).
 
-Leave out pairs your hard rules already handle (e.g. pairs with a deal
-breaker), so the fit spends its capacity on the pairs that compete.
+### Split Conflict Masks (`Conflict` and `ConflictRule`)
+Store boolean traits in `has: u64` and `rejects: u64`. At query time, partition bits between:
+* `exclude_mask`: deal-breakers that drop conflicting candidates outright.
+* `penalty_mask` + `penalty`: soft clashes that subtract a fixed `penalty` (for example `1_000_000_000` to rank clashing items below all clean items while keeping them available when clean candidates are scarce, reproducing a score cap such as `min(S, 45)`).
 
-More lanes, better fit. The plain surrogate above has one weight per term.
-Some cases need more:
+### Two-Way Geographic Radius (`Geo`)
+When `schema.geo()` is `true`, items store `(lat, lng, max_radius_m)` in `1e-5` degrees and meters. Setting `max_radius_m > 0` on an item enforces the item's own service or commute limit alongside the viewer's `radius_m`. Create the schema with `geo = false` for non-spatial domains to omit those 12 bytes per record.
 
-- Interactions between features (tidiness × guests, say): add `x_a,i x_b,j`
-  products, a *bilinear* map `q_a = W x_a` with a fitted matrix `W`.
-- Per-item detail (individual answers, not category averages): more lanes.
+## 5. Per-Lane Quantization
 
-compatmips takes 32, 64, 128 or 256 lanes; the cost per item grows roughly in step.
+`compatmips` multiplies `int8` candidate lanes (`[-128, 127]`) by `int16` query lanes (`[-32768, 32767]`):
 
-## 4. What goes in the engine besides the vector
+1. Candidate per-lane scale: For each lane `j`, compute `max_j = max_b |c_b,j|` across the corpus (clamped to at least `1e-9`) and quantize `round(127 * c_b,j / max_j)`. Giving the quadratic bias lane `A_b` its own `max_j` preserves precision despite its larger numeric range.
+2. Inverse query pre-scale: Multiply each query lane `q_a,j` by `max_j / 127` so `q_a,j * c_b,j` remains invariant up to rounding.
+3. Whole-query normalization: Scale the entire pre-scaled query vector so `max_j |q_a,j| = 32_000` and round to `int16`. Scaling all lanes of `q_a` by a positive constant preserves candidate ordering.
 
-Hard rules shouldn't be approximated. compatmips checks them exactly, per item, and
-both ways, which is what makes it a *reciprocal* recommender:
+## 6. Evaluating Recall and Sizing `k`
 
-| Rule | How it's stored | Check |
-|---|---|---|
-| Who may see whom (role, gender preference, market side) | `groups` (what I am) and `accepts` (what I'll take), 32 bits each | `item.groups & viewer.accepts ≠ 0` and `viewer.groups & item.accepts ≠ 0` |
-| Deal breakers ("I won't live with a smoker") | `has` and `rejects`, 64 bits each | conflict if `item.has & viewer.rejects` or `item.rejects & viewer.has`; then subtract a penalty, or drop the item |
-| Budgets, dates, ages, sizes | four `i32` attributes per item, ranges in the request | e.g. a max on the item's rent *and* a min on the item's budget, so it works for both sides |
-| Distance | location in 1e-5 degrees, radius in the request | bounding box, then haversine |
+Always size `k` by measuring Recall@N against brute-force ground truth on a validation sample:
 
-A penalty large enough to push conflicting items below every clean one
-reproduces a cap like "at most 45" for ranking purposes. The exact rescore
-then applies the real cap.
+1. Compute the true top `N` (for example `N = 20`) eligible candidates under your exact `S(a, b)`.
+2. Run `compatmips` at `k = 50, 100, 200, ...`, rescore those `k` hits with `S(a, b)`, and measure both shortlist recall and exact top-`N` agreement.
 
-## 5. Quantisation
-
-The engine multiplies int8 candidate lanes by int16 query lanes. To get there:
-
-1. Per-lane scale on the candidate side. For each lane `j`, find the largest
-   `|c_j|` over all candidates, and store `round(127 · c_j / max_j)`.
-2. The inverse on the query side. Multiply `q_j` by `max_j / 127`, so
-   `q_j c_j` is unchanged apart from rounding.
-3. One scale for the whole query. Scale `q` so its largest `|value|` is 32,000,
-   and round. A positive scale on the query multiplies every score by the same
-   factor, so the ranking doesn't change.
-
-Recompute the per-lane maxima when you rebuild the vectors. The bias lane
-`A_b` usually has the largest range, so it benefits most from its own scale.
-
-The int32 sum can't overflow: |c| ≤ 128 and |q| ≤ 32,768 give products under
-2²², and 256 of them stay under 2³⁰.
-
-## 6. Retrieve, then rescore
-
-The engine's top `k` is a shortlist. Rescore it with the real score and
-show the best of those. Size `k` by measuring:
-
-- Recall@N: for a sample of viewers, compute the true top `N` by brute
-  force with the real score, and check what share of it the shortlist contains.
-  Pick the smallest `k` that meets your bar.
-- Count ties carefully: if several items tie at the `N`th score, any of them
-  counts.
-
-On the synthetic data in the example (20,000 people, 17 of 128 lanes used,
-R² = 0.927):
-
-| Shortlist | True top 20 found |
-|---|---|
-| k = 100 | 96.9% |
-| k = 200 | 99.5% |
-
-After the exact rescore, 90.5% of viewers got exactly the true top 20 in the
-right order: a single missed item changes the list, so this is a much stricter
-measure than recall.
-
-## 7. Why exact search
-
-At up to a few million items per shard, scanning everything costs a few
-milliseconds per search on one core (about 5 ns per item at 128 lanes in
-WebAssembly). That's usually small next to the network round trip and the
-rescore. Exact search means the only approximation is the surrogate, which you
-can measure and improve. An approximate index adds a second error source that
-interacts badly with hard filters: graph indexes lose recall when many
-neighbours are filtered out.
-
-When a shard grows past several million items, there are options that keep
-the same inputs:
-
-- Bound and stop early: `q·c ≤ ‖q‖·‖c‖`, so with items sorted by `‖c‖` the
-  scan can stop once that bound drops below the current `k`th score. This is
-  exact.
-- 4-bit codes and a rescan: less memory to read per item, then rescore the
-  best few thousand at full precision.
-- Partitioning (IVF or ScaNN): scan only the partitions whose centres score
-  highest for the query. This is approximate, so raise `k` to compensate.
-
-## 8. Checklist
-
-1. Write your score as squared differences, both-way products and shared
-   needs. Push everything else into hard rules or the rescore.
-2. Fit the weights on sampled pairs (ridge, weights ≥ 0).
-3. Build `c_b` (with the bias `A_b`) and `q_a`, and check that
-   `q_a·c_b − S(a,b)` is constant in `b`.
-4. Quantise per lane.
-5. Encode the hard rules as groups, conflict masks, ranges and a location.
-6. Measure recall@N against brute force, and pick `k`.
-7. Rescore the shortlist with the real score.
+On the 20,000-profile synthetic benchmark in [examples/fit-and-search.mjs](../examples/fit-and-search.mjs) (17 active lanes in a 32-lane schema, surrogate `R^2 = 0.929`), `k = 100` recovers ~99.0% of the true top 20 and `k = 200` recovers ~99.9%.

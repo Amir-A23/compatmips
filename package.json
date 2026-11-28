@@ -1,17 +1,21 @@
 {
   "name": "compatmips",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "compatmips: a K-MIPS reciprocal recommender calculation engine (WebAssembly glue)",
+  "description": "compatmips: an exact K-MIPS reciprocal retrieval engine (WebAssembly SDK)",
   "license": "Apache-2.0",
   "author": "Amir",
   "type": "module",
   "main": "js/compatmips.mjs",
-  "files": ["js/compatmips.mjs"],
+  "types": "js/compatmips.d.ts",
+  "files": [
+    "js/compatmips.mjs",
+    "js/compatmips.d.ts"
+  ],
   "scripts": {
     "build": "cargo build --release --target wasm32-unknown-unknown",
     "test": "node --test js/test.mjs",
     "bench": "node js/bench.mjs",
-    "example": "node examples/fit-and-search.mjs"
+    "example": "node examples/domains.mjs && node examples/fit-and-search.mjs"
   }
 }

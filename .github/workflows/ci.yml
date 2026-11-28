@@ -7,19 +7,38 @@ on:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        features: ["", "dims32", "dims64", "dims256"]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --features "${{ matrix.features }}" -- -D warnings
-      - run: cargo test --features "${{ matrix.features }}"
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+      - run: cargo test --doc
+      - run: cargo check --manifest-path fuzz/Cargo.toml --no-default-features
 
-  wasm:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo test --all-targets
+
+  wasi-simd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: bytecodealliance/actions/wasmtime/setup@v2
+      - name: Run Rust test suite on wasm32-wasip1 SIMD
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run
+        run: cargo test --target wasm32-wasip1
+
+  wasm-js:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -32,13 +51,32 @@ jobs:
           node-version: 24
       - run: cargo clippy --target wasm32-unknown-unknown --release -- -D warnings
       - run: cargo build --release --target wasm32-unknown-unknown
-      - name: Size and SIMD check
+      - name: Check binary size and code-section SIMD instructions
         run: |
           size=$(stat -c %s target/wasm32-unknown-unknown/release/compatmips.wasm)
           echo "compatmips.wasm: $size bytes"
-          test "$size" -lt 131072
+          test "$size" -lt 163840
+          node --input-type=module -e '
+            import { readFile } from "node:fs/promises";
+            import assert from "node:assert/strict";
+            import { countWasmSimdDotOps } from "./js/wasm-inspect.mjs";
+            const wasm = await readFile("target/wasm32-unknown-unknown/release/compatmips.wasm");
+            const count = countWasmSimdDotOps(wasm);
+            console.log("code-section i32x4.dot_i16x8_s instructions:", count);
+            assert.ok(count >= 4);
+          '
       - run: node --test js/test.mjs
+      - run: node examples/domains.mjs
       - run: node examples/fit-and-search.mjs 5000
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo +nightly miri test --lib
 
   fuzz:
     runs-on: ubuntu-latest

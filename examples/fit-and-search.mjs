@@ -1,22 +1,21 @@
-// End to end on synthetic data: a pairwise compatibility formula →
-// a fitted surrogate → query and candidate vectors → compatmips → exact rerank.
-// It measures how much of the true top 20 the engine's shortlist finds.
+// End-to-end surrogate fitting and retrieval evaluation on synthetic profiles.
 //
-// Run (after building the .wasm):  node examples/fit-and-search.mjs [people=20000]
+// 1. Generates N synthetic profiles and defines a non-linear ground-truth score.
+// 2. Fits a quadratic/bilinear surrogate by ridge regression.
+// 3. Quantizes candidate vectors to int8 and query vectors to int16.
+// 4. Retrieves shortlists with compatmips and reranks them with the exact score.
 //
-// See docs/technique.md for the maths. Everything here is made up: the
-// traits, the "true" formula and the people.
+// Run (after building `.wasm`):  node examples/fit-and-search.mjs [people=20000]
 
 import { readFile } from "node:fs/promises";
 import { CompatMips, encodeRecords } from "../js/compatmips.mjs";
 
 const N = Number(process.argv[2] ?? 20_000);
 const VIEWERS = 200;
-const TOP = 20;
+const TOP_N = 20;
 
-// ---------------------------------------------------------------- people
 let seed = 0x9e3779b97f4a7c15n;
-function rand() {
+function nextUniform() {
   seed ^= (seed << 13n) & 0xffffffffffffffffn;
   seed ^= seed >> 7n;
   seed ^= (seed << 17n) & 0xffffffffffffffffn;
@@ -24,191 +23,286 @@ function rand() {
 }
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 
-const TRAITS = 6; // e.g. tidiness, noise, guests, schedule, sharing, social energy (0..1)
-const CATS = 4; //   sensitivity s (how much a habit bothers you) and habit h (how much you do it), per category
-const CONFLICT_BITS = 8; // things someone has, or won't accept in a counterpart
+const TRAIT_COUNT = 6;
+const HABIT_CATS = 4;
+const DEALBREAKER_BITS = 8;
+const TRAIT_WEIGHTS = [14, 10, 8, 9, 6, 5];
 
-function person(i) {
-  const t = Array.from({ length: TRAITS }, () => clamp01(0.5 + (rand() - 0.5) * 1.2));
-  const s = Array.from({ length: CATS }, () => rand());
-  const h = Array.from({ length: CATS }, (_, c) => clamp01(rand() * (1.2 - s[c]))); // sensitive people do less of it
-  const e = (rand() - 0.5) * 2; // position in the area, -1..1 (≈ ±30 km)
-  const n = (rand() - 0.5) * 2;
+function makePerson(index) {
+  const traits = Array.from({ length: TRAIT_COUNT }, () => clamp01(0.5 + (nextUniform() - 0.5) * 1.2));
+  const sensitivity = Array.from({ length: HABIT_CATS }, () => nextUniform());
+  const habit = Array.from({ length: HABIT_CATS }, (_, c) =>
+    clamp01(nextUniform() * (1.2 - sensitivity[c])),
+  );
+  const east = (nextUniform() - 0.5) * 2;
+  const north = (nextUniform() - 0.5) * 2;
+
   let has = 0n;
   let rejects = 0n;
-  for (let b = 0; b < CONFLICT_BITS; b++) {
-    if (rand() < 0.08) has |= 1n << BigInt(b);
-    if (rand() < 0.05) rejects |= 1n << BigInt(b);
+  for (let b = 0; b < DEALBREAKER_BITS; b++) {
+    if (nextUniform() < 0.08) has |= 1n << BigInt(b);
+    if (nextUniform() < 0.05) rejects |= 1n << BigInt(b);
   }
-  const group = rand() < 0.5 ? 1 : 2;
-  const accepts = rand() < 0.7 ? 3 : group; // most accept both groups, some only their own
-  return { i, t, s, h, e, n, has, rejects, group, accepts };
+  const group = nextUniform() < 0.5 ? 1 : 2;
+  const accepts = nextUniform() < 0.7 ? 3 : group;
+  return { index, traits, sensitivity, habit, east, north, has, rejects, group, accepts };
 }
-const people = Array.from({ length: N }, (_, i) => person(i));
 
-// ---------------------------------------------------------------- the "true" score
-// Deliberately not a quadratic: absolute differences, a max() for friction,
-// a distance term with a plateau, and a hard cap at 45 for a conflict.
-function trueScore(a, b) {
-  let s = 100;
-  for (let k = 0; k < TRAITS; k++) s -= [14, 10, 8, 9, 6, 5][k] * Math.abs(a.t[k] - b.t[k]) ** 1.4;
-  for (let c = 0; c < CATS; c++) s -= 18 * Math.max(a.h[c] * b.s[c], b.h[c] * a.s[c]);
-  const d = Math.hypot(a.e - b.e, a.n - b.n);
-  s -= 12 * Math.min(1, d / 1.5) ** 2;
-  if ((a.has & b.rejects) !== 0n || (b.has & a.rejects) !== 0n) s = Math.min(s, 45);
-  return s;
-}
-const eligible = (a, b) => a !== b && (b.group & a.accepts) !== 0 && (a.group & b.accepts) !== 0;
+const people = Array.from({ length: N }, (_, i) => makePerson(i));
 
-// ---------------------------------------------------------------- 1. fit the surrogate
-// S(a,b) = c0 − Σ m_k (t_a,k − t_b,k)² − Σ f_c (h_a,c s_b,c + h_b,c s_a,c) − g ((e_a−e_b)² + (n_a−n_b)²)
-// Fit m, f, g (and c0) by ridge regression on random non-conflicting pairs.
-const FEATURES = TRAITS + CATS + 1;
-function features(a, b) {
-  const x = [];
-  for (let k = 0; k < TRAITS; k++) x.push(-((a.t[k] - b.t[k]) ** 2));
-  for (let c = 0; c < CATS; c++) x.push(-(a.h[c] * b.s[c] + b.h[c] * a.s[c]));
-  x.push(-((a.e - b.e) ** 2 + (a.n - b.n) ** 2));
-  x.push(1); // intercept
-  return x;
+// Non-quadratic ground-truth compatibility score with a cap of 45 on deal-breakers.
+function exactCompatibility(a, b) {
+  let score = 100;
+  for (let k = 0; k < TRAIT_COUNT; k++) {
+    score -= TRAIT_WEIGHTS[k] * Math.abs(a.traits[k] - b.traits[k]) ** 1.4;
+  }
+  for (let c = 0; c < HABIT_CATS; c++) {
+    score -= 18 * Math.max(a.habit[c] * b.sensitivity[c], b.habit[c] * a.sensitivity[c]);
+  }
+  const dist = Math.hypot(a.east - b.east, a.north - b.north);
+  score -= 12 * Math.min(1, dist / 1.5) ** 2;
+  if ((a.has & b.rejects) !== 0n || (b.has & a.rejects) !== 0n) {
+    score = Math.min(score, 45);
+  }
+  return score;
 }
-function ridge(X, y, lambda) {
-  const p = X[0].length;
-  const A = Array.from({ length: p }, () => new Array(p).fill(0));
-  const v = new Array(p).fill(0);
-  for (let r = 0; r < X.length; r++) {
-    for (let i = 0; i < p; i++) {
-      v[i] += X[r][i] * y[r];
-      for (let j = 0; j < p; j++) A[i][j] += X[r][i] * X[r][j];
+
+function isEligiblePair(a, b) {
+  return a !== b && (b.group & a.accepts) !== 0 && (a.group & b.accepts) !== 0;
+}
+
+// 1. Fit the bilinear/quadratic surrogate on clean sampled pairs.
+const FEATURE_TERMS = TRAIT_COUNT + HABIT_CATS + 1;
+
+function pairFeatures(a, b) {
+  const row = new Array(FEATURE_TERMS + 1);
+  let pos = 0;
+  for (let k = 0; k < TRAIT_COUNT; k++) row[pos++] = -((a.traits[k] - b.traits[k]) ** 2);
+  for (let c = 0; c < HABIT_CATS; c++) {
+    row[pos++] = -(a.habit[c] * b.sensitivity[c] + b.habit[c] * a.sensitivity[c]);
+  }
+  row[pos++] = -((a.east - b.east) ** 2 + (a.north - b.north) ** 2);
+  row[pos] = 1; // intercept
+  return row;
+}
+
+function solveRidgeRegression(designMatrix, targets, lambda) {
+  const cols = designMatrix[0].length;
+  const normal = Array.from({ length: cols }, () => new Array(cols).fill(0));
+  const rhs = new Array(cols).fill(0);
+
+  for (let r = 0; r < designMatrix.length; r++) {
+    const x = designMatrix[r];
+    const y = targets[r];
+    for (let i = 0; i < cols; i++) {
+      rhs[i] += x[i] * y;
+      for (let j = 0; j < cols; j++) normal[i][j] += x[i] * x[j];
     }
   }
-  for (let i = 0; i < p - 1; i++) A[i][i] += lambda; // don't shrink the intercept
-  // Gaussian elimination with partial pivoting.
-  for (let col = 0; col < p; col++) {
-    let piv = col;
-    for (let r = col + 1; r < p; r++) if (Math.abs(A[r][col]) > Math.abs(A[piv][col])) piv = r;
-    [A[col], A[piv]] = [A[piv], A[col]];
-    [v[col], v[piv]] = [v[piv], v[col]];
-    for (let r = 0; r < p; r++) {
+  for (let i = 0; i < cols - 1; i++) normal[i][i] += lambda;
+
+  for (let col = 0; col < cols; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < cols; r++) {
+      if (Math.abs(normal[r][col]) > Math.abs(normal[pivot][col])) pivot = r;
+    }
+    [normal[col], normal[pivot]] = [normal[pivot], normal[col]];
+    [rhs[col], rhs[pivot]] = [rhs[pivot], rhs[col]];
+    for (let r = 0; r < cols; r++) {
       if (r === col) continue;
-      const f = A[r][col] / A[col][col];
-      for (let c2 = col; c2 < p; c2++) A[r][c2] -= f * A[col][c2];
-      v[r] -= f * v[col];
+      const factor = normal[r][col] / normal[col][col];
+      for (let c2 = col; c2 < cols; c2++) normal[r][c2] -= factor * normal[col][c2];
+      rhs[r] -= factor * rhs[col];
     }
   }
-  return v.map((vi, i) => vi / A[i][i]);
+  return rhs.map((val, i) => val / normal[i][i]);
 }
 
-const X = [];
-const y = [];
-while (X.length < 30_000) {
-  const a = people[Math.floor(rand() * N)];
-  const b = people[Math.floor(rand() * N)];
+const sampleX = [];
+const sampleY = [];
+while (sampleX.length < 30_000) {
+  const a = people[Math.floor(nextUniform() * N)];
+  const b = people[Math.floor(nextUniform() * N)];
   if (a === b || (a.has & b.rejects) !== 0n || (b.has & a.rejects) !== 0n) continue;
-  X.push(features(a, b));
-  y.push(trueScore(a, b));
+  sampleX.push(pairFeatures(a, b));
+  sampleY.push(exactCompatibility(a, b));
 }
-const theta = ridge(X, y, 1).map((w, i) => (i < FEATURES ? Math.max(0, w) : w)); // keep m, f, g ≥ 0
-const m = theta.slice(0, TRAITS);
-const f = theta.slice(TRAITS, TRAITS + CATS);
-const g = theta[TRAITS + CATS];
-const pred = X.map((x) => x.reduce((acc, xi, i) => acc + xi * theta[i], 0));
-const mean = y.reduce((a, b) => a + b, 0) / y.length;
-const r2 = 1 - pred.reduce((acc, p, i) => acc + (y[i] - p) ** 2, 0) / y.reduce((acc, v) => acc + (v - mean) ** 2, 0);
 
-// ---------------------------------------------------------------- 2. vectors
-// Expanding the squares, S(a,b) = q_a · c_b + (terms in a only), with
-//   c_b = [ t_b (6), s_b (4), h_b (4), e_b, n_b, A_b ]
-//   q_a = [ 2 m t_a, −f h_a, −f s_a, 2 g e_a, 2 g n_a, −1 ]
-//   A_b = Σ m_k t_b,k² + g (e_b² + n_b²)        (the candidate-only "bias")
-const LANES = TRAITS + CATS * 2 + 3;
-const cand = (b) => [...b.t, ...b.s, ...b.h, b.e, b.n, b.t.reduce((acc, tk, k) => acc + m[k] * tk * tk, 0) + g * (b.e ** 2 + b.n ** 2)];
-const query = (a) => [...a.t.map((tk, k) => 2 * m[k] * tk), ...a.h.map((hc, c) => -f[c] * hc), ...a.s.map((sc, c) => -f[c] * sc), 2 * g * a.e, 2 * g * a.n, -1];
+const weights = solveRidgeRegression(sampleX, sampleY, 1).map((w, i) =>
+  i < FEATURE_TERMS ? Math.max(0, w) : w,
+);
+const traitWeights = weights.slice(0, TRAIT_COUNT);
+const frictionWeights = weights.slice(TRAIT_COUNT, TRAIT_COUNT + HABIT_CATS);
+const geoWeight = weights[TRAIT_COUNT + HABIT_CATS];
 
-// Check the algebra before quantising: for any viewer a, q_a · c_b − S(a,b)
-// must be the same for every b (it depends on a only).
+let residualSq = 0;
+let totalSq = 0;
+const targetMean = sampleY.reduce((sum, v) => sum + v, 0) / sampleY.length;
+for (let i = 0; i < sampleX.length; i++) {
+  let pred = 0;
+  for (let j = 0; j < weights.length; j++) pred += sampleX[i][j] * weights[j];
+  residualSq += (sampleY[i] - pred) ** 2;
+  totalSq += (sampleY[i] - targetMean) ** 2;
+}
+const r2 = 1 - residualSq / totalSq;
+
+// 2. Build unquantized candidate and query vectors (17 active lanes -> 32-lane schema).
+const USED_LANES = TRAIT_COUNT + HABIT_CATS * 2 + 3;
+const SCHEMA = { dims: 32, gates: 1, spans: 0, geo: false };
+
+function buildCandidateFloats(p) {
+  let candidateBias = geoWeight * (p.east ** 2 + p.north ** 2);
+  for (let k = 0; k < TRAIT_COUNT; k++) candidateBias += traitWeights[k] * p.traits[k] ** 2;
+  return [...p.traits, ...p.sensitivity, ...p.habit, p.east, p.north, candidateBias];
+}
+
+function buildQueryFloats(p) {
+  return [
+    ...p.traits.map((t, k) => 2 * traitWeights[k] * t),
+    ...p.habit.map((h, c) => -frictionWeights[c] * h),
+    ...p.sensitivity.map((s, c) => -frictionWeights[c] * s),
+    2 * geoWeight * p.east,
+    2 * geoWeight * p.north,
+    -1,
+  ];
+}
+
+// Verify algebraic equivalence before quantization: q(a)·c(b) - surrogate(a,b) depends on `a` only.
 {
-  const dot = (q, c) => q.reduce((acc, qj, j) => acc + qj * c[j], 0);
-  const surrogate = (a, b) => features(a, b).reduce((acc, x, i) => acc + x * theta[i], 0);
-  const a = people[0];
-  const gaps = people.slice(1, 50).map((b) => dot(query(a), cand(b)) - surrogate(a, b));
-  if (Math.max(...gaps) - Math.min(...gaps) > 1e-9) throw new Error("the expansion doesn't match the surrogate");
+  const viewer = people[0];
+  const qVec = buildQueryFloats(viewer);
+  let minGap = Infinity;
+  let maxGap = -Infinity;
+  for (let i = 1; i < Math.min(people.length, 50); i++) {
+    const cVec = buildCandidateFloats(people[i]);
+    const dotVal = qVec.reduce((acc, qj, j) => acc + qj * cVec[j], 0);
+    const surVal = pairFeatures(viewer, people[i]).reduce((acc, xj, j) => acc + xj * weights[j], 0);
+    const gap = dotVal - surVal;
+    if (gap < minGap) minGap = gap;
+    if (gap > maxGap) maxGap = gap;
+  }
+  if (maxGap - minGap > 1e-9) {
+    throw new Error("vector expansion does not match the fitted surrogate");
+  }
 }
 
-// Quantise. Each candidate lane j gets its own scale (largest |value| → 127),
-// and the query lane is multiplied by the inverse, so q_j c_j is unchanged up
-// to rounding. Then the whole query is scaled so its largest |value| is
-// 32,000: a positive scale on the query doesn't change the ranking.
-const C = people.map(cand);
-const laneMax = Array.from({ length: LANES }, (_, j) => Math.max(1e-9, ...C.map((c) => Math.abs(c[j]))));
-const toI8 = (c) => c.map((v, j) => Math.round((v / laneMax[j]) * 127));
-function toI16(q) {
-  const scaled = q.map((v, j) => (v * laneMax[j]) / 127);
-  const big = Math.max(...scaled.map(Math.abs));
-  return scaled.map((v) => Math.round((v / big) * 32_000));
+// 3. Per-lane int8 candidate quantization (loop-based so arbitrary N never overflows the call stack).
+const rawCandidates = people.map(buildCandidateFloats);
+const laneMax = new Float64Array(USED_LANES).fill(1e-9);
+for (let i = 0; i < rawCandidates.length; i++) {
+  const row = rawCandidates[i];
+  for (let j = 0; j < USED_LANES; j++) {
+    const abs = Math.abs(row[j]);
+    if (abs > laneMax[j]) laneMax[j] = abs;
+  }
 }
 
-// ---------------------------------------------------------------- 3. engine
-const engine = await CompatMips.create(await readFile(new URL("../target/wasm32-unknown-unknown/release/compatmips.wasm", import.meta.url)));
-const pad = (v) => [...v, ...new Array(engine.dims - v.length).fill(0)];
-const idOf = (i) => {
+function quantizeCandidate(cFloats) {
+  const out = new Int8Array(SCHEMA.dims);
+  for (let j = 0; j < USED_LANES; j++) {
+    out[j] = Math.max(-127, Math.min(127, Math.round((cFloats[j] / laneMax[j]) * 127)));
+  }
+  return out;
+}
+
+function quantizeQuery(qFloats) {
+  const rescaled = new Float64Array(USED_LANES);
+  let maxAbs = 1e-9;
+  for (let j = 0; j < USED_LANES; j++) {
+    const v = (qFloats[j] * laneMax[j]) / 127;
+    rescaled[j] = v;
+    if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+  }
+  const out = new Int16Array(SCHEMA.dims);
+  for (let j = 0; j < USED_LANES; j++) {
+    out[j] = Math.round((rescaled[j] / maxAbs) * 32_000);
+  }
+  return out;
+}
+
+// 4. Load into compatmips and measure Recall@20.
+const wasm = await readFile(
+  new URL("../target/wasm32-unknown-unknown/release/compatmips.wasm", import.meta.url),
+);
+const engine = await CompatMips.create(wasm, { seed: 1n });
+const shard = engine.createShard(SCHEMA);
+
+function indexToId(i) {
   const id = new Uint8Array(16);
-  new DataView(id.buffer).setUint32(12, i);
+  new DataView(id.buffer).setUint32(12, i, false);
   return id;
-};
-const shard = engine.createShard();
-engine.load(
+}
+const uuidToIndex = (uuid) => Number.parseInt(uuid.replaceAll("-", "").slice(24), 16);
+
+engine.loadChunked(
   shard,
   encodeRecords(
-    people.map((p, i) => ({ id: idOf(i), dims: pad(toI8(C[i])), groups: p.group, accepts: p.accepts, has: p.has, rejects: p.rejects })),
-    engine.dims,
+    people.map((p, i) => ({
+      id: indexToId(i),
+      dims: quantizeCandidate(rawCandidates[i]),
+      groups: p.group,
+      accepts: p.accepts,
+      has: p.has,
+      rejects: p.rejects,
+    })),
+    SCHEMA,
   ),
 );
-const indexOf = (uuid) => parseInt(uuid.replaceAll("-", "").slice(24), 16);
 
-// ---------------------------------------------------------------- 4. measure
 const recall = { 100: 0, 200: 0 };
-let exactAfterRerank = 0;
-let searchMs = 0;
+let exactTopMatches = 0;
+let totalSearchMs = 0;
+
 for (let v = 0; v < VIEWERS; v++) {
-  const a = people[Math.floor(rand() * N)];
-  const truth = people
-    .filter((b) => eligible(a, b))
-    .map((b) => ({ i: b.i, s: trueScore(a, b) }))
-    .sort((x, z) => z.s - x.s)
-    .slice(0, TOP)
-    .map((h) => h.i);
-  const request = {
-    query: pad(toI16(query(a))),
+  const viewer = people[Math.floor(nextUniform() * N)];
+  const trueTop = people
+    .filter((b) => isEligiblePair(viewer, b))
+    .map((b) => ({ index: b.index, score: exactCompatibility(viewer, b) }))
+    .sort((x, y) => y.score - x.score)
+    .slice(0, TOP_N)
+    .map((h) => h.index);
+
+  const baseQuery = {
+    query: quantizeQuery(buildQueryFloats(viewer)),
     shards: [shard],
-    exclude: [idOf(a.i)],
-    groups: a.group,
-    accepts: a.accepts,
-    has: a.has,
-    rejects: a.rejects,
+    exclude: [indexToId(viewer.index)],
+    groups: viewer.group,
+    accepts: viewer.accepts,
+    has: viewer.has,
+    rejects: viewer.rejects,
     conflict: "penalty",
-    penalty: 1_000_000_000, // a conflict sinks the item below every clean one
+    penalty: 1_000_000_000,
   };
+
   for (const k of [100, 200]) {
-    const t = performance.now();
-    const hits = engine.search({ ...request, k });
-    searchMs += performance.now() - t;
-    const got = new Set(hits.map((h) => indexOf(h.id)));
-    recall[k] += truth.filter((i) => got.has(i)).length / TOP;
+    const t0 = performance.now();
+    const hits = engine.search({ ...baseQuery, k });
+    totalSearchMs += performance.now() - t0;
+
+    const shortlist = new Set(hits.map((h) => uuidToIndex(h.id)));
+    recall[k] += trueTop.filter((idx) => shortlist.has(idx)).length / TOP_N;
+
     if (k === 200) {
-      // The exact rerank: score the shortlist with the true formula.
-      const reranked = [...got]
-        .map((i) => ({ i, s: trueScore(a, people[i]) }))
-        .sort((x, z) => z.s - x.s)
-        .slice(0, TOP)
-        .map((h) => h.i);
-      if (reranked.every((i, n) => i === truth[n])) exactAfterRerank++;
+      const reranked = [...shortlist]
+        .map((idx) => ({ index: idx, score: exactCompatibility(viewer, people[idx]) }))
+        .sort((x, y) => y.score - x.score)
+        .slice(0, TOP_N)
+        .map((h) => h.index);
+      if (reranked.length === trueTop.length && reranked.every((idx, pos) => idx === trueTop[pos])) {
+        exactTopMatches++;
+      }
     }
   }
 }
 
-console.log(`${N.toLocaleString("en")} synthetic people, ${VIEWERS} viewers, ${LANES} of ${engine.dims} lanes used`);
-console.log(`fit: ${FEATURES} coefficients by ridge regression on 30,000 pairs, R² = ${r2.toFixed(3)}`);
-console.log(`true top ${TOP} found in the shortlist: k=100 ${((100 * recall[100]) / VIEWERS).toFixed(1)}%, k=200 ${((100 * recall[200]) / VIEWERS).toFixed(1)}%`);
-console.log(`viewers whose final top ${TOP} after the exact rerank equals the true top ${TOP}: ${((100 * exactAfterRerank) / VIEWERS).toFixed(1)}%`);
-console.log(`engine time: ${(searchMs / (VIEWERS * 2)).toFixed(2)} ms per search`);
+engine.destroy();
+
+console.log(`${N.toLocaleString("en")} synthetic profiles, ${VIEWERS} viewers, ${USED_LANES}/${SCHEMA.dims} lanes active`);
+console.log(`ridge fit on 30,000 non-conflicting pairs: R² = ${r2.toFixed(3)}`);
+console.log(
+  `recall of true top ${TOP_N}: k=100 ${((100 * recall[100]) / VIEWERS).toFixed(1)}%, k=200 ${((100 * recall[200]) / VIEWERS).toFixed(1)}%`,
+);
+console.log(
+  `viewers with exact top ${TOP_N} order after rerank (k=200): ${((100 * exactTopMatches) / VIEWERS).toFixed(1)}%`,
+);
+console.log(`mean engine search latency: ${(totalSearchMs / (VIEWERS * 2)).toFixed(2)} ms`);

@@ -1,68 +1,18 @@
-//! Differential test: the engine against a brute-force reference (filter
-//! everything, score everything, sort, take the best), over many random
-//! shards, items, filters, conflicts and exclusions.
+//! Differential tests comparing `Engine` (typed, wire, and FFI paths) against
+//! the shared brute-force oracle across varied schemas, scan orders, shard
+//! modes, two-way filters, split conflicts, and exclusion sets.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
-use compatmips::dot::dot_reference;
-use compatmips::filter::{ConflictMode, Radius, Range};
-use compatmips::record::{ATTRS, DIMS, Id, RecordSpec, UNKNOWN};
-use compatmips::{Engine, Hit, RequestSpec};
+mod common;
 
-struct Rng(u64);
+use common::{Rng, reference_explain, reference_search};
+use compatmips::wire::{encode_batch, encode_query, load_shard_wire};
+use compatmips::{
+    Conflict, ConflictRule, Engine, Gate, Geo, Hit, Id, Query, Record, ScanOrder, Schema,
+    ShardMode, Span, SpanFilter,
+};
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn chance(&mut self, pct: u64) -> bool {
-        self.below(100) < pct
-    }
-    fn i8(&mut self) -> i8 {
-        i8::try_from(i64::try_from(self.below(256)).unwrap() - 128).unwrap()
-    }
-    fn i16(&mut self, span: i64) -> i16 {
-        i16::try_from(
-            i64::try_from(self.below(u64::try_from(2 * span + 1).unwrap())).unwrap() - span,
-        )
-        .unwrap()
-    }
-    fn int(&mut self, lo: i32, hi: i32) -> i32 {
-        let span = u64::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap();
-        i32::try_from(i64::from(lo) + i64::try_from(self.below(span)).unwrap()).unwrap()
-    }
-    /// A few bits out of `bits`.
-    fn sparse(&mut self, bits: u32) -> u64 {
-        let mut m = 0u64;
-        for _ in 0..self.below(3) {
-            m |= 1 << self.below(u64::from(bits));
-        }
-        m
-    }
-    /// Group masks: one or two of four groups.
-    fn groups(&mut self) -> u32 {
-        let a = 1u32 << self.below(4);
-        if self.chance(30) {
-            a | (1 << self.below(4))
-        } else {
-            a
-        }
-    }
-    fn id(&mut self) -> Id {
-        let mut id = [0u8; 16];
-        id[..8].copy_from_slice(&self.next().to_le_bytes());
-        id[8..].copy_from_slice(&self.next().to_le_bytes());
-        id
-    }
-}
-
-/// Shard centres, 1e-5 degrees.
 const CENTRES: [(i32, i32); 4] = [
     (315_000, 10_169_000),
     (5_410_000, 1_003_300),
@@ -70,227 +20,339 @@ const CENTRES: [(i32, i32); 4] = [
     (4_071_000, -7_400_000),
 ];
 
-fn random_item(rng: &mut Rng, centre: (i32, i32)) -> RecordSpec {
-    let mut r = RecordSpec::new(rng.id(), core::array::from_fn(|_| rng.i8()));
-    r.groups = rng.groups();
-    r.accepts = if rng.chance(30) {
-        u32::MAX
+fn random_span(rng: &mut Rng) -> Option<Span> {
+    if rng.chance(18) {
+        None
+    } else if rng.chance(25) {
+        Some(Span::exact(rng.int(-1_000, 3_000)))
     } else {
-        rng.groups()
-    };
-    r.has = rng.sparse(64);
-    r.rejects = rng.sparse(64);
-    r.attrs = core::array::from_fn(|_| {
-        if rng.chance(15) {
-            UNKNOWN
-        } else {
-            rng.int(-1_000, 3_000)
-        }
-    });
-    r.location = rng.chance(90).then(|| {
-        (
-            centre.0 + rng.int(-15_000, 15_000),
-            centre.1 + rng.int(-15_000, 15_000),
-        )
-    });
-    r
-}
-
-/// The rules, written plainly.
-fn passes(spec: &RequestSpec, m: &RecordSpec) -> bool {
-    let groups_ok = m.groups & spec.accepts != 0 && spec.groups & m.accepts != 0;
-    let ranges_ok = spec.ranges.iter().zip(&m.attrs).all(|(r, &v)| {
-        if v == UNKNOWN {
-            r.unknown_passes
-        } else {
-            r.min <= v && v <= r.max
-        }
-    });
-    let distance_ok = match (spec.radius_m, spec.location, m.location) {
-        (0, _, _) => true,
-        (_, None, _) => false,
-        (_, Some(_), None) => spec.location_unknown_passes,
-        (radius, Some((lat, lng)), Some((item_lat, item_lng))) => {
-            Radius::new(lat, lng, radius).contains(item_lat, item_lng)
-        }
-    };
-    groups_ok && ranges_ok && distance_ok
-}
-
-/// The score after the conflict rule, or `None` if the item is dropped.
-fn reference_score(spec: &RequestSpec, m: &RecordSpec) -> Option<i32> {
-    let base = dot_reference(&m.dims, &spec.query);
-    let conflict = m.has & spec.rejects != 0 || m.rejects & spec.has != 0;
-    match (spec.conflict, conflict) {
-        (_, false) | (ConflictMode::Off, true) => Some(base),
-        (ConflictMode::Penalty(p), true) => Some(base.saturating_sub(p)),
-        (ConflictMode::Exclude, true) => None,
+        let a = rng.int(-1_000, 3_000);
+        let b = rng.int(-1_000, 3_000);
+        Span::new(a.min(b), a.max(b))
     }
 }
 
-fn reference(spec: &RequestSpec, shards: &[Vec<RecordSpec>]) -> Vec<Hit> {
-    let mut out: Vec<Hit> = Vec::new();
-    for shard in shards {
-        let remaining = usize::from(spec.k).saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        let mut hits: Vec<Hit> = shard
-            .iter()
-            .filter(|m| passes(spec, m) && !spec.exclude.contains(&m.id))
-            .filter_map(|m| reference_score(spec, m).map(|score| Hit { score, id: m.id }))
-            .collect();
-        hits.sort_by(Hit::rank_cmp);
-        hits.truncate(remaining);
-        out.extend(hits);
-    }
-    out
-}
-
-#[test]
-fn engine_matches_brute_force() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for round in 0..60 {
-        let mut engine = Engine::new();
-        let mut shards: Vec<Vec<RecordSpec>> = Vec::new();
-        let mut handles = Vec::new();
-        for &centre in &CENTRES {
-            let n = usize::try_from(rng.below(if round % 5 == 0 { 30 } else { 600 })).unwrap();
-            let items: Vec<RecordSpec> = (0..n).map(|_| random_item(&mut rng, centre)).collect();
-            let h = engine.create_shard().unwrap();
-            let bytes: Vec<u8> = items.iter().flat_map(RecordSpec::encode).collect();
-            engine.shard_mut(h).unwrap().load(&bytes).unwrap();
-            handles.push(h);
-            shards.push(items);
-        }
-
-        for _ in 0..25 {
-            let home = usize::try_from(rng.below(4)).unwrap();
-            let mut order: Vec<usize> = vec![home];
-            order.extend((0..4).filter(|&c| c != home));
-            let mut spec = RequestSpec::new(
-                1 + u16::try_from(rng.below(150)).unwrap(),
-                core::array::from_fn(|_| rng.i16(32_000)),
-                order.iter().map(|&c| handles[c]).collect(),
-            );
-            spec.groups = rng.groups();
-            spec.accepts = if rng.chance(30) {
+fn random_record(rng: &mut Rng, schema: Schema, centre: (i32, i32)) -> Record {
+    let dims: Vec<i8> = (0..schema.dims()).map(|_| rng.i8()).collect();
+    let mut rec = Record::for_schema(schema, rng.id(), dims);
+    rec.conflict = Conflict {
+        has: rng.sparse_u64(64),
+        rejects: rng.sparse_u64(64),
+    };
+    for g in &mut rec.gates {
+        *g = Gate {
+            groups: rng.group_mask(),
+            accepts: if rng.chance(30) {
                 u32::MAX
             } else {
-                rng.groups()
+                rng.group_mask()
+            },
+        };
+    }
+    for s in &mut rec.spans {
+        *s = random_span(rng);
+    }
+    if schema.geo() && rng.chance(88) {
+        let lat = centre.0 + rng.int(-18_000, 18_000);
+        let lng = centre.1 + rng.int(-18_000, 18_000);
+        let item_radius = if rng.chance(35) {
+            1_000 + u32::try_from(rng.below(35_000)).unwrap()
+        } else {
+            0
+        };
+        rec.geo = Geo::new(lat, lng, item_radius);
+    }
+    rec
+}
+
+fn random_query(
+    rng: &mut Rng,
+    schema: Schema,
+    shards: Vec<u32>,
+    home_centre: (i32, i32),
+    excl_handle: Option<u32>,
+    inline_excl: Vec<Id>,
+) -> Query {
+    let k = u16::try_from(1 + rng.below(120)).unwrap();
+    let qvec: Vec<i16> = (0..schema.dims()).map(|_| rng.i16(32_000)).collect();
+    let mut q = Query::new(schema, k, qvec, shards);
+    q.shard_mode = if rng.chance(50) {
+        ShardMode::Priority
+    } else {
+        ShardMode::Global
+    };
+    q.scan_order = match rng.below(3) {
+        0 => ScanOrder::Auto,
+        1 => ScanOrder::DotFirst,
+        _ => ScanOrder::FilterFirst,
+    };
+    for g in &mut q.gates {
+        *g = Gate {
+            groups: rng.group_mask(),
+            accepts: if rng.chance(30) {
+                u32::MAX
+            } else {
+                rng.group_mask()
+            },
+        };
+    }
+    for sf in &mut q.spans {
+        if rng.chance(35) {
+            *sf = SpanFilter {
+                span: random_span(rng),
+                missing_passes: rng.chance(50),
             };
-            spec.has = rng.sparse(64);
-            spec.rejects = rng.sparse(64);
-            spec.conflict = match rng.below(3) {
-                0 => ConflictMode::Off,
-                1 => ConflictMode::Penalty(if rng.chance(50) {
-                    50_000_000
-                } else {
-                    rng.int(0, 500_000)
-                }),
-                _ => ConflictMode::Exclude,
+        }
+    }
+    let has = rng.sparse_u64(64);
+    let rejects = rng.sparse_u64(64);
+    q.conflict = match rng.below(4) {
+        0 => ConflictRule::OFF,
+        1 => ConflictRule::exclude(has, rejects),
+        2 => ConflictRule::penalize(
+            has,
+            rejects,
+            if rng.chance(50) {
+                50_000_000
+            } else {
+                rng.int(0, 400_000)
+            },
+        )
+        .unwrap(),
+        _ => {
+            // Split hard + soft conflict bits in one rule.
+            let penalty = rng.int(1, 250_000);
+            ConflictRule::new(
+                has,
+                rejects,
+                0x0000_ffff_0000_ffff,
+                0xffff_0000_ffff_0000,
+                penalty,
+            )
+            .unwrap()
+        }
+    };
+    if schema.geo() {
+        q.location = rng.chance(85).then(|| {
+            (
+                home_centre.0 + rng.int(-10_000, 10_000),
+                home_centre.1 + rng.int(-10_000, 10_000),
+            )
+        });
+        q.radius_m = if rng.chance(40) {
+            1 + u32::try_from(rng.below(30_000)).unwrap()
+        } else {
+            0
+        };
+        q.missing_geo_passes = rng.chance(30);
+    }
+    q.exclude_set = excl_handle;
+    q.exclude_ids = inline_excl;
+    q
+}
+
+#[test]
+fn engine_matches_oracle_across_schemas_modes_and_scan_orders() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+
+    for round in 0u64..48 {
+        let schema = rng.schema();
+        let mut engine = Engine::with_seed(u128::from(round) + 1);
+        let mut shards_data: Vec<Vec<Record>> = Vec::new();
+        let mut handles = Vec::new();
+
+        for (c_idx, &centre) in CENTRES.iter().enumerate() {
+            // Mix small shards and >512-item shards so `ScanOrder::Auto`'s strided probe runs.
+            let n = if round % 4 == 0 {
+                rng.below(35)
+            } else {
+                520 + rng.below(240)
             };
-            for r in &mut spec.ranges[..ATTRS] {
-                if rng.chance(30) {
-                    let a = rng.int(-1_000, 3_000);
-                    let b = rng.int(-1_000, 3_000);
-                    *r = Range {
-                        min: a.min(b),
-                        max: a.max(b),
-                        unknown_passes: rng.chance(50),
-                    };
+            let mut recs: Vec<Record> = (0..n)
+                .map(|_| random_record(&mut rng, schema, centre))
+                .collect();
+            // Inject an occasional cross-shard duplicate to exercise deduplication in both modes.
+            if c_idx > 0 && !shards_data[0].is_empty() && !recs.is_empty() && rng.chance(40) {
+                recs[0].id = shards_data[0][0].id;
+            }
+            let h = engine.create_shard(schema).unwrap();
+            if rng.chance(50) {
+                engine.shard_mut(h).unwrap().load(&recs).unwrap();
+            } else {
+                let batch = encode_batch(schema, &recs).unwrap();
+                load_shard_wire(engine.shard_mut(h).unwrap(), &batch).unwrap();
+            }
+            handles.push(h);
+            shards_data.push(recs);
+        }
+
+        let excl_handle = engine.create_exclusions().unwrap();
+        let held_excl: Vec<Id> = shards_data[0]
+            .iter()
+            .filter(|_| rng.chance(8))
+            .map(|r| r.id)
+            .collect();
+        engine.exclusions_add(excl_handle, &held_excl).unwrap();
+
+        for q_idx in 0..16 {
+            let home = rng.below(CENTRES.len());
+            let mut order = vec![home];
+            order.extend((0..CENTRES.len()).filter(|&i| i != home));
+
+            let inline_excl: Vec<Id> = shards_data[home]
+                .iter()
+                .filter(|_| rng.chance(8))
+                .map(|r| r.id)
+                .collect();
+            let use_set = rng.chance(60);
+
+            let ordered_handles: Vec<u32> = order.iter().map(|&i| handles[i]).collect();
+            let ordered_shards: Vec<Vec<Record>> =
+                order.iter().map(|&i| shards_data[i].clone()).collect();
+
+            let q = random_query(
+                &mut rng,
+                schema,
+                ordered_handles,
+                CENTRES[home],
+                use_set.then_some(excl_handle),
+                inline_excl,
+            );
+            let active_set: &[Id] = if use_set { &held_excl } else { &[] };
+            let expected = reference_search(&q, &ordered_shards, active_set);
+
+            // Check Auto, DotFirst, and FilterFirst all return identical hits.
+            for scan_order in [ScanOrder::Auto, ScanOrder::DotFirst, ScanOrder::FilterFirst] {
+                let mut q_ord = q.clone();
+                q_ord.scan_order = scan_order;
+                let (got, stats) = engine.search_with_stats(&q_ord).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "round {round} query {q_idx} schema {schema:?} order {scan_order:?}"
+                );
+                assert_eq!(stats.returned, got.len());
+            }
+
+            // Check wire round-trip produces the exact same query behavior.
+            let wire_q = compatmips::wire::decode_query(&encode_query(&q).unwrap()).unwrap();
+            assert_eq!(engine.search(&wire_q).unwrap(), expected);
+
+            // Spot-check `explain` against the oracle on the first item of each shard.
+            for (pos, &s_idx) in order.iter().enumerate() {
+                if let Some(first_item) = shards_data[s_idx].first() {
+                    let got_exp = engine
+                        .explain(&q, handles[s_idx], &first_item.id)
+                        .unwrap()
+                        .unwrap();
+                    let exp_oracle =
+                        reference_explain(&q, &ordered_shards, Some(pos), first_item, active_set);
+                    assert_eq!(got_exp.raw_score, exp_oracle.raw_score);
+                    assert_eq!(got_exp.final_score, exp_oracle.final_score);
+                    assert_eq!(got_exp.gates_passed, exp_oracle.gates_passed);
+                    assert_eq!(got_exp.spans_passed, exp_oracle.spans_passed);
+                    assert_eq!(got_exp.distance_passed, exp_oracle.distance_passed);
+                    assert_eq!(got_exp.excluded, exp_oracle.excluded);
+                    assert_eq!(
+                        got_exp.shadowed_by_earlier_shard,
+                        exp_oracle.shadowed_by_earlier_shard
+                    );
+                    assert_eq!(got_exp.eligible, exp_oracle.eligible);
                 }
             }
-            spec.location = rng.chance(85).then(|| {
-                (
-                    CENTRES[home].0 + rng.int(-10_000, 10_000),
-                    CENTRES[home].1 + rng.int(-10_000, 10_000),
-                )
-            });
-            spec.radius_m = if rng.chance(30) {
-                1 + u32::try_from(rng.below(30_000)).unwrap()
-            } else {
-                0
-            };
-            spec.location_unknown_passes = rng.chance(30);
-            spec.exclude = shards[home]
-                .iter()
-                .filter(|_| rng.chance(10))
-                .map(|m| m.id)
-                .collect();
-
-            let expected = reference(
-                &spec,
-                &order.iter().map(|&c| shards[c].clone()).collect::<Vec<_>>(),
-            );
-            let got = engine.search(&spec.encode().unwrap()).unwrap();
-            assert_eq!(got, expected, "round {round}");
         }
     }
 }
 
 #[test]
-fn first_shard_is_never_displaced() {
-    let mut rng = Rng(7);
-    let mut engine = Engine::new();
-    let weak: Vec<RecordSpec> = (0..50)
-        .map(|_| RecordSpec::new(rng.id(), [1; DIMS]))
-        .collect();
-    let strong: Vec<RecordSpec> = (0..50)
-        .map(|_| RecordSpec::new(rng.id(), [100; DIMS]))
-        .collect();
-    let own = engine.create_shard().unwrap();
-    let other = engine.create_shard().unwrap();
-    for (h, items) in [(own, &weak), (other, &strong)] {
-        let bytes: Vec<u8> = items.iter().flat_map(RecordSpec::encode).collect();
-        engine.shard_mut(h).unwrap().load(&bytes).unwrap();
-    }
-
-    let hits = engine
-        .search(
-            &RequestSpec::new(60, [1; DIMS], vec![own, other])
-                .encode()
-                .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(hits.len(), 60);
-    // All 50 from the first shard come first, despite lower scores; 10 others fill.
-    let lanes = i32::try_from(DIMS).unwrap();
-    assert!(hits[..50].iter().all(|h| h.score == lanes));
-    assert!(hits[50..].iter().all(|h| h.score == 100 * lanes));
-}
-
-#[test]
-fn ties_break_by_id_on_both_scan_paths() {
+fn ties_break_by_id_across_all_scan_orders_and_shard_modes() {
     let mut rng = Rng(11);
-    let mut engine = Engine::new();
-    let h = engine.create_shard().unwrap();
-    // 300 items with only four distinct vectors: scores tie in large groups.
-    let items: Vec<RecordSpec> = (0..300)
-        .map(|_| {
-            let mut r = random_item(&mut rng, CENTRES[0]);
-            r.dims = [i8::try_from(rng.below(4)).unwrap(); DIMS];
-            r.groups = 1;
-            r.accepts = u32::MAX;
-            r
-        })
-        .collect();
-    let bytes: Vec<u8> = items.iter().flat_map(RecordSpec::encode).collect();
-    engine.shard_mut(h).unwrap().load(&bytes).unwrap();
+    let schema = Schema::new(64, 1, 2, false).unwrap();
+    let mut engine = Engine::with_seed(99);
+    let s1 = engine.create_shard(schema).unwrap();
+    let s2 = engine.create_shard(schema).unwrap();
 
-    for selective in [false, true] {
-        for k in [1u16, 7, 40, 150] {
-            let mut spec = RequestSpec::new(k, [1; DIMS], vec![h]);
-            if selective {
-                spec.ranges[0] = Range {
-                    min: -1_000,
-                    max: 3_000,
-                    unknown_passes: true,
-                };
+    let make_tied = |rng: &mut Rng, count: usize| -> Vec<Record> {
+        (0..count)
+            .map(|_| {
+                let v = i8::try_from(rng.below(4)).unwrap();
+                let mut r = Record::for_schema(schema, rng.id(), vec![v; 64]);
+                r.spans[0] = Some(Span::exact(rng.int(0, 10)));
+                r
+            })
+            .collect()
+    };
+
+    let items1 = make_tied(&mut rng, 300);
+    let items2 = make_tied(&mut rng, 300);
+    engine.shard_mut(s1).unwrap().load(&items1).unwrap();
+    engine.shard_mut(s2).unwrap().load(&items2).unwrap();
+
+    for mode in [ShardMode::Priority, ShardMode::Global] {
+        for order in [ScanOrder::Auto, ScanOrder::DotFirst, ScanOrder::FilterFirst] {
+            for k in [1u16, 7, 40, 150] {
+                let mut q = Query::new(schema, k, vec![1; 64], vec![s1, s2]);
+                q.shard_mode = mode;
+                q.scan_order = order;
+                q.spans[0] = SpanFilter::required(Span::new(0, 5).unwrap());
+
+                let expected = reference_search(&q, &[items1.clone(), items2.clone()], &[]);
+                let got = engine.search(&q).unwrap();
+                assert_eq!(got, expected, "mode {mode:?} order {order:?} k {k}");
             }
-            let expected = reference(&spec, std::slice::from_ref(&items));
-            let got = engine.search(&spec.encode().unwrap()).unwrap();
-            assert_eq!(got, expected, "k {k}, selective {selective}");
         }
     }
+}
+
+#[test]
+fn prefix_consistency_holds_in_global_mode_with_duplicates() {
+    let schema = Schema::new(32, 0, 0, false).unwrap();
+    let mut engine = Engine::with_seed(5);
+    let s1 = engine.create_shard(schema).unwrap();
+    let s2 = engine.create_shard(schema).unwrap();
+
+    let x = [1u8; 16];
+    let y = [2u8; 16];
+    let z = [3u8; 16];
+
+    // X is in s1 (score 50) and also in s2 (stale score 100); Y is in s1 (80); Z is in s2 (70).
+    engine
+        .shard_mut(s1)
+        .unwrap()
+        .load(&[
+            Record::for_schema(schema, x, vec![50; 32]),
+            Record::for_schema(schema, y, vec![80; 32]),
+        ])
+        .unwrap();
+    engine
+        .shard_mut(s2)
+        .unwrap()
+        .load(&[
+            Record::for_schema(schema, x, vec![100; 32]),
+            Record::for_schema(schema, z, vec![70; 32]),
+        ])
+        .unwrap();
+
+    let mut qvec = vec![0i16; 32];
+    qvec[0] = 1;
+    let mut q1 = Query::new(schema, 1, qvec.clone(), vec![s1, s2]);
+    q1.shard_mode = ShardMode::Global;
+    let mut q2 = q1.clone();
+    q2.k = 2;
+    let mut q3 = q1.clone();
+    q3.k = 3;
+
+    let top1 = engine.search(&q1).unwrap();
+    let top2 = engine.search(&q2).unwrap();
+    let top3 = engine.search(&q3).unwrap();
+
+    assert_eq!(top1, &top2[..1]);
+    assert_eq!(top2, &top3[..2]);
+    assert_eq!(
+        top3,
+        vec![
+            Hit { score: 80, id: y },
+            Hit { score: 70, id: z },
+            Hit { score: 50, id: x },
+        ]
+    );
 }
