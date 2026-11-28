@@ -244,6 +244,5 @@ Copyright (C) 2026 Amir.
 compatmips is licensed under the GNU General Public License, version 3. See
 [LICENSE](LICENSE) for the full text.
 
-This program is distributed in the hope that it will be useful, but WITHOUT
-ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+This program is distributed WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
 FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
